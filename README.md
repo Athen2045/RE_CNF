@@ -1,13 +1,13 @@
 # RE:LARP
 
-A modified version of CNF build (From FLUXER), a compatibility layer that runs an Xbox Series title natively on Windows from
+A modified version of [CNF](https://git.gtahub.st/recklessfish/CNF-Larp), a compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
 **Test with your own copy of the game of your choice**
 
 ## Credits
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
+- **[VIctory](https://git.gtahub.st/github/Marvisak--VIctory)** by Marvisak and its
   contributors is the base of everything here. Licensed GPL-3.0-or-later; so
   is this fork.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
