@@ -1,12 +1,9 @@
-# larp
+# RE:LARP
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
+A modified version of CNF build (From FLUXER), a compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**Test with your own copy of the game of your choice**
 
 ## Credits
 
