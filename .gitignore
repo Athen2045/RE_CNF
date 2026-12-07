@@ -1,0 +1,7 @@
+# Build output
+/target/
+
+# Local agent / maintainer notes (never committed)
+/context.md
+/agents.md
+/tasks.md
