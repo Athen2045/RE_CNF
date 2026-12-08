@@ -3,8 +3,6 @@
 A modified version of [CNF](https://git.gtahub.st/recklessfish/CNF-Larp), a compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
-**Test with your own copy of the game of your choice**
-
 ## Credits
 
 - **[VIctory](https://git.gtahub.st/github/Marvisak--VIctory)** by Marvisak and its
