@@ -1089,6 +1089,32 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The per-object tint lookup (`+0x50EB750`), which the view-finish job
+/// (`+0x31890`) calls for each object it lists. It probes the table's
+/// 16-slot groups until it finds the key and never stops at a group with an
+/// empty slot, so a key that is not there spins its render worker forever
+/// (a thread at `+0x50EB826`): no frame begins again, and the title's
+/// watchdog ends the process 30 s later (the `+0x2215c35` crash). The step
+/// to the next group is sent through a cave in int3 padding that leaves by
+/// the function's own exit when the group has an empty slot (`apps/larp`
+/// `hooks.rs` `tint_lookup`).
+///
+/// Offsets and bytes from upstream gamingwithhomie/larp PR #553, as ported
+/// in the cnf-larp-amd package (2026-12-06), for build b99f876b; the patch
+/// checks every byte it replaces first.
+#[derive(Debug, Clone, Copy)]
+pub struct TintLookup {
+    /// The probe's step to the next group: `inc eax; jmp loop` (7 bytes).
+    pub step: usize,
+    pub step_bytes: &'static [u8],
+    /// int3 padding the cave is written into.
+    pub cave: usize,
+    /// The function's exit, reached with "not found".
+    pub exit: usize,
+    /// The probe loop's head, where the step jumps back to.
+    pub probe: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1163,6 +1189,7 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
+    pub tint_lookup: Option<TintLookup>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -1593,6 +1620,14 @@ const HOOKS: &[Hooks] = &[Hooks {
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
+    tint_lookup: Some(TintLookup {
+        step: 0x50E_B9D1,
+        // inc eax; jmp -0x1C9 (to `probe`).
+        step_bytes: &[0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF],
+        cave: 0x55E_824D,
+        exit: 0x50E_B910,
+        probe: 0x50E_B80F,
+    }),
     settings: Some(SettingsManager {
         apply: Function {
             rva: 0x1D7_0C40,

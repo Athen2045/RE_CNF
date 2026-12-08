@@ -829,15 +829,43 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     true
 }
 
+/// `LARP_XMA_PRIORITY` (-2 to 2, Windows' relative thread priorities;
+/// default 1, above normal): the decoding thread's priority. On the console
+/// the decoder is hardware the mixer never waits on; here a decoder of
+/// ordinary priority that the scheduler holds back (a busy CPU, a process
+/// paging) lets the rings run dry, which is heard as crackle. Ported from
+/// the cnf-larp-amd package (2026-12-06, GPL-3.0-or-later).
+fn decoder_priority() -> i32 {
+    std::env::var("LARP_XMA_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(1, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority = decoder_priority();
+            tracing::info!(priority, "XMA decoder: thread started (LARP_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
+                    if priority != 0 {
+                        // SAFETY: this thread's own priority, with its
+                        // pseudo-handle.
+                        let set = unsafe {
+                            windows_sys::Win32::System::Threading::SetThreadPriority(
+                                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                priority,
+                            )
+                        };
+                        if set == 0 {
+                            tracing::warn!(priority, "XMA decoder: priority not set");
+                        }
+                    }
                     #[cfg(feature = "diagnostics")]
                     larp_gpu::on_report(count::report);
                     let mut busy = Vec::new();

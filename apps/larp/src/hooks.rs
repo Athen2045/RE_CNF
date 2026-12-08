@@ -1682,6 +1682,82 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The rel32 of a jump or call whose instruction ends at `from_end`, to `to`.
+fn rel32(from_end: usize, to: usize) -> [u8; 4] {
+    ((to as i64 - from_end as i64) as i32).to_le_bytes()
+}
+
+/// The cave and the new step of [`tint_lookup`], for the lookup `t` with its
+/// offsets made addresses by `base`. At the step `rax` is the group number
+/// and `rdx` the table's groups (144 bytes each: 16 control bytes, then
+/// the slots); `r11` and `xmm1` are free there, as the probe loop
+/// reloads them. The cave tests the group's control bytes for an empty slot
+/// (high bit set) and leaves by the function's exit if one is there; else it
+/// steps on as the stock code did.
+fn tint_lookup_code(t: &larp_game::hooks::TintLookup, base: usize) -> (Vec<u8>, Vec<u8>) {
+    let (cave_at, exit, probe, step_at) =
+        (base + t.cave, base + t.exit, base + t.probe, base + t.step);
+    let mut cave = vec![
+        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
+        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
+        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
+        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
+        0x45, 0x85, 0xDB, // test r11d, r11d
+        0x0F, 0x85, // jne exit
+    ];
+    cave.extend(rel32(cave_at + cave.len() + 4, exit));
+    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp probe
+    cave.extend(rel32(cave_at + cave.len() + 4, probe));
+    let mut step = vec![0xE9]; // jmp cave
+    step.extend(rel32(step_at + 5, cave_at));
+    step.extend([0x90, 0x90]);
+    (cave, step)
+}
+
+/// `LARP_TINT_EXIT=0`: the tint lookup is left as the title has it.
+fn tint_exit_on() -> bool {
+    std::env::var("LARP_TINT_EXIT").map_or(true, |v| v.trim() != "0")
+}
+
+/// Lets the per-object tint lookup give up on a key that is not in its
+/// table (`larp_game::hooks::TintLookup`), in the image at `base`, if it is
+/// a build we have it for: the object then draws without its tint instead
+/// of the render worker spinning until the title's watchdog ends the run.
+/// Ported from the cnf-larp-amd package (2026-12-06, GPL-3.0-or-later), a
+/// port of upstream gamingwithhomie/larp PR #553. Call before the title
+/// runs.
+pub fn tint_lookup(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str =
+        "a tint key that is not there spins a render worker until the watchdog ends the run";
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.tint_lookup) else {
+        tracing::warn!("hook: none for this build (tint lookup): {WITHOUT}");
+        return;
+    };
+    if !tint_exit_on() {
+        tracing::info!("hook: tint lookup left as the title has it (LARP_TINT_EXIT=0)");
+        return;
+    }
+    let (cave, step) = tint_lookup_code(&t, base);
+    let padding = vec![0xCC; cave.len()];
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet. Both writes check the bytes they replace (int3 padding, then the stock
+    // step), and the cave is in place before the jump into it.
+    let placed = unsafe {
+        larp_loader::patch(base + t.cave, &padding, &cave)
+            .and_then(|()| larp_loader::patch(base + t.step, t.step_bytes, &step))
+    };
+    match placed {
+        Ok(()) => tracing::info!(
+            "hook: tint lookup returns on a missing key (title+{:#x})",
+            t.step
+        ),
+        Err(e) => tracing::warn!(
+            "hook: tint lookup at title+{:#x} not patched: {e}; {WITHOUT}",
+            t.step
+        ),
+    }
+}
+
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail asks for
@@ -2280,5 +2356,38 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+#[cfg(test)]
+mod tint_lookup_tests {
+    use super::tint_lookup_code;
+
+    fn target(code: &[u8], at: usize, rel_at: usize) -> usize {
+        let rel = i32::from_le_bytes(code[rel_at..rel_at + 4].try_into().unwrap());
+        (at as i64 + (rel_at + 4) as i64 + i64::from(rel)) as usize
+    }
+
+    #[test]
+    fn jumps_land_where_the_table_says() {
+        let t = larp_game::hooks::hooks(
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+        )
+        .and_then(|h| h.tint_lookup)
+        .expect("the retail build has the tint lookup");
+        let base = 0x1_4000_0000;
+        let (cave, step) = tint_lookup_code(&t, base);
+        // The step replaces the stock bytes one for one, and goes to the cave.
+        assert_eq!(step.len(), t.step_bytes.len());
+        assert_eq!(step[0], 0xE9);
+        assert_eq!(target(&step, base + t.step, 1), base + t.cave);
+        // The cave: jne to the exit, then inc eax; jmp to the probe loop.
+        assert_eq!(&cave[21..23], &[0x0F, 0x85]);
+        assert_eq!(target(&cave, base + t.cave, 23), base + t.exit);
+        assert_eq!(&cave[27..30], &[0xFF, 0xC0, 0xE9]);
+        assert_eq!(target(&cave, base + t.cave, 30), base + t.probe);
+        assert_eq!(cave.len(), 34);
+        // The stock step's own jump goes to the same probe loop.
+        assert_eq!(target(t.step_bytes, base + t.step, 3), base + t.probe);
     }
 }

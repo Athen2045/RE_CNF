@@ -1407,6 +1407,108 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// `LARP_VIEW_PADDING=keep`: placed views are keyed with the words
+/// [`without_padding`] clears as the title wrote them (the leak, to compare
+/// against); otherwise they are cleared.
+fn padding_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var("LARP_VIEW_PADDING").is_ok_and(|v| v.trim() == "keep"))
+}
+
+/// A view of placed memory with the words it does not use zeroed: the
+/// resource description's padding (after its dimension and at its end), the
+/// view description's padding (shader views: between the component mapping
+/// and the union), the union's words past the member its dimension uses,
+/// and the console words past the address.
+///
+/// The title leaves stack bytes in those words, so before this every create
+/// was a new shape ([`Views::shape`]): the shapes filled up after about half
+/// an hour to an hour of play (all [`SHAPES`]), and from then on every
+/// placed view (some 15,000 a second) became a table entry kept for the
+/// run: 21.9 million entries (about 7 GB) after an hour, growing about
+/// 250 MB a minute, with the frame time rising and the audio crackling as
+/// the process paged. Nothing reads these words: the host reads the view's
+/// words 0-9 and the address (`srv_desc`, `uav_desc`, `buffer_extent`,
+/// `texevents::lookup`, `resource::first_mip`), and textures are keyed by
+/// `resource::placed_desc_key`, which drops the same resource words.
+///
+/// Ported from the cnf-larp-amd package (`source/linux`, 2026-12-06,
+/// GPL-3.0-or-later). The same fix is in iceboerg00/larp-amd 21618abe,
+/// from gamingwithhomie/larp v1.1.8-amd. The word layouts are D3D12's
+/// public `D3D12_SHADER_RESOURCE_VIEW_DESC` and
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC`.
+pub(crate) fn without_padding(
+    unordered: bool,
+    mut resource: [u32; 14],
+    mut desc: [u32; 16],
+) -> ([u32; 14], [u32; 16]) {
+    if padding_kept() {
+        return (resource, desc);
+    }
+    clear_padding(unordered, &mut resource, &mut desc);
+    (resource, desc)
+}
+
+/// [`without_padding`]'s clearing, whatever the switch says.
+fn clear_padding(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
+    // D3D12_RESOURCE_DESC: Dimension, padding, Alignment, ... Flags, padding.
+    resource[1] = 0;
+    resource[13] = 0;
+    // Where the union starts, and the words each dimension uses of it.
+    let (union, used) = if unordered {
+        // Format, ViewDimension, the union from word 2 (8-aligned) to word 9.
+        let used = match desc[1] {
+            1 => 7,     // buffer: FirstElement (2), NumElements, stride, CounterOffsetInBytes (2), Flags
+            2 => 1,     // 1D: MipSlice
+            3 | 8 => 3, // 1D array: MipSlice, FirstArraySlice, ArraySize; 3D: MipSlice, FirstWSlice, WSize
+            4 => 2,     // 2D: MipSlice, PlaneSlice
+            5 => 4,     // 2D array: MipSlice, FirstArraySlice, ArraySize, PlaneSlice
+            6 => 1,     // 2D multisampled: its unused field
+            7 => 2,     // 2D multisampled array: FirstArraySlice, ArraySize
+            _ => 8,     // unknown: all kept
+        };
+        (2, used)
+    } else {
+        // Format, ViewDimension, the component mapping, padding, the union
+        // from word 4 to word 9.
+        desc[3] = 0;
+        let used = match desc[1] {
+            1 => 5,         // buffer: FirstElement (2), NumElements, stride, Flags
+            2 | 8 | 9 => 3, // 1D, 3D, cube: MostDetailedMip, MipLevels, ResourceMinLODClamp
+            3 => 5,         // 1D array: + FirstArraySlice, ArraySize
+            10 => 5,        // cube array: + First2DArrayFace, NumCubes
+            4 => 4,         // 2D: MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp
+            5 => 6,         // 2D array: + FirstArraySlice, ArraySize
+            6 => 1,         // 2D multisampled: its unused field
+            7 => 2,         // 2D multisampled array: FirstArraySlice, ArraySize
+            11 => 2,        // ray-tracing structure: its address (2)
+            _ => 6,         // unknown: all kept
+        };
+        (4, used)
+    };
+    desc[union + used..10].fill(0);
+    desc[12..].fill(0);
+}
+
+/// For the 5 s report: the shapes of placed views numbered (of
+/// [`SHAPES`]) and the table's entries in use and free. Shapes that climb
+/// toward the limit, or entries that keep growing, are the leak
+/// [`without_padding`] ends. Ported with it (cnf-larp-amd, 2026-12-06).
+pub(crate) fn views_line() {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let (shapes, entries, free) = (views.shapes, views.list.len(), views.free.len());
+    drop(views);
+    tracing::info!(
+        "views: {shapes} shapes of placed views (limit {SHAPES}), {} table entries in use, {free} free; padding cleared {}",
+        entries - free,
+        if padding_kept() {
+            "no (LARP_VIEW_PADDING=keep)"
+        } else {
+            "yes"
+        }
+    );
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1424,6 +1526,7 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        let (resource, desc) = without_padding(false, resource, desc);
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1506,6 +1609,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(true, resource, desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1713,3 +1817,72 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod padding_tests {
+    use super::clear_padding;
+
+    /// A description whose every word is non-zero, as stack garbage leaves it.
+    fn garbage() -> ([u32; 14], [u32; 16]) {
+        (
+            std::array::from_fn(|i| 0xA5A5_0000 | i as u32),
+            std::array::from_fn(|i| 0x5A5A_0000 | i as u32),
+        )
+    }
+
+    #[test]
+    fn shader_view_2d_keeps_its_fields_and_address() {
+        let (mut resource, mut desc) = garbage();
+        desc[1] = 4; // Texture2D
+        let before = desc;
+        clear_padding(false, &mut resource, &mut desc);
+        assert_eq!((resource[1], resource[13]), (0, 0));
+        assert_eq!(desc[3], 0, "padding after the component mapping");
+        assert_eq!(&desc[..3], &before[..3]);
+        assert_eq!(
+            &desc[4..8],
+            &before[4..8],
+            "MostDetailedMip, MipLevels, PlaneSlice, MinLOD"
+        );
+        assert_eq!(&desc[8..10], &[0, 0]);
+        assert_eq!(&desc[10..12], &before[10..12], "the address");
+        assert_eq!(&desc[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn unordered_buffer_keeps_words_2_to_8() {
+        let (mut resource, mut desc) = garbage();
+        desc[1] = 1; // buffer
+        let before = desc;
+        clear_padding(true, &mut resource, &mut desc);
+        assert_eq!(&desc[..9], &before[..9]);
+        assert_eq!(desc[9], 0, "tail padding");
+        assert_eq!(&desc[10..12], &before[10..12]);
+    }
+
+    #[test]
+    fn same_view_with_other_garbage_is_one_key() {
+        let (mut r1, mut d1) = garbage();
+        let (mut r2, mut d2) = garbage();
+        d1[1] = 5;
+        d2[1] = 5;
+        // Only padding and unused words differ.
+        r2[1] ^= 0xFFFF;
+        r2[13] ^= 0xFFFF;
+        d2[3] ^= 0xFFFF;
+        d2[12] ^= 0xFFFF;
+        d2[15] ^= 0xFFFF;
+        clear_padding(false, &mut r1, &mut d1);
+        clear_padding(false, &mut r2, &mut d2);
+        assert_eq!((r1, d1), (r2, d2));
+    }
+
+    #[test]
+    fn unknown_dimension_keeps_the_whole_union() {
+        let (mut resource, mut desc) = garbage();
+        desc[1] = 99;
+        let before = desc;
+        clear_padding(true, &mut resource, &mut desc);
+        assert_eq!(&desc[..12], &before[..12]);
+    }
+}
