@@ -9,7 +9,7 @@
 #   2. cargo build --release -p larp (-NoBuild uses what target\release holds).
 #   3. A clean copy is assembled in target\package\<Name> (only program files: nothing of the game).
 #   4. -Zip: that copy is zipped to target\package\<Name>-<version>-<commit>.zip, the file to publish.
-#   5. The copy is installed into -Out (default %LOCALAPPDATA%\RE-LARP), the folder that is played
+#   5. The copy is installed into -Out (default <Documents>\My Games\RE-LARP), the folder that is played
 #      from: the package's own files there are replaced, and everything a run made or the user set is
 #      kept (cache\, data\, logs\, mods\, bin\dlss, bin\streamline, bin\fsr, options.ini,
 #      bindings.ini). -NoInstall skips this step.
@@ -24,12 +24,16 @@
 # repository (rule #1). Nor is a folder of another build (upstream's) written over or moved out of
 # without -Force: upstream's AppData\Local\CNF-Larp is read only to this project.
 #
+# Not under AppData: run from a packaged (MSIX) app, such as the Claude desktop app, Windows redirects
+# writes under %LOCALAPPDATA% and %APPDATA% into that app's private LocalCache, where Explorer and the
+# player never see them. -Out and -From under AppData are therefore refused unless -Force.
+#
 #   powershell -NoProfile -ExecutionPolicy Bypass -File dist\pack.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File dist\pack.ps1 -Zip -NoInstall
 #   powershell -NoProfile -ExecutionPolicy Bypass -File dist\pack.ps1 -Out D:\Test\RE-LARP -RedistDir C:\path\to\redist
-#   powershell -NoProfile -ExecutionPolicy Bypass -File dist\pack.ps1 -Out %LOCALAPPDATA%\RE-LARP-new -From %LOCALAPPDATA%\RE-LARP
+#   powershell -NoProfile -ExecutionPolicy Bypass -File dist\pack.ps1 -Out "<Documents>\My Games\RE-LARP-new" -From "<Documents>\My Games\RE-LARP"
 param(
-    [string]$Out = (Join-Path $env:LOCALAPPDATA 'RE-LARP'),
+    [string]$Out = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\RE-LARP'),
     [string]$From = '',
     [string]$Name = 'RE-LARP',
     [string]$RedistDir = '',
@@ -143,6 +147,11 @@ if ($Zip) {
 
 # 5. The play folder.
 if ($NoInstall) { return }
+foreach ($p in @($Out) + @(if ($From) { $From })) {
+    if (((Test-Under $p $env:LOCALAPPDATA) -or (Test-Under $p $env:APPDATA)) -and -not $Force) {
+        throw "$p is under AppData, which a packaged app's writes are redirected away from; use another folder, or -Force"
+    }
+}
 if (Test-Under $Out $repo) { throw "$Out is inside the source tree: the play folder fills with game data (rule #1)" }
 $outBuild = Join-Path $Out 'BUILD.txt'
 if ((Test-Path -LiteralPath $outBuild) -and -not (Select-String -LiteralPath $outBuild -Pattern 'RE:LARP' -Quiet) -and -not $Force) {
