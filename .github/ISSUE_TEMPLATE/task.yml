@@ -1,0 +1,28 @@
+name: Task or feature
+description: Work to do on the layer, a port from upstream or a fork, or a tooling change.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What and why
+      description: The goal, and the symptom or reason behind it.
+    validations:
+      required: true
+
+  - type: input
+    id: layers
+    attributes:
+      label: Layers / files
+      description: Where the work lands (e.g. L4 `larp-gpu/src/descriptor.rs`).
+
+  - type: textarea
+    id: source
+    attributes:
+      label: Source, if this is a port
+      description: Project, commit or version, and license. Code from XCL is reference only and is never pasted.
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: The checks that show it works (build, unit tests, offline translate, live run and what to look for).

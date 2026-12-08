@@ -1,0 +1,12 @@
+# Keeps the GitHub Actions versions in .github/workflows current. Cargo
+# dependencies are pinned on purpose (agents rules: no version changes without
+# a task), so they are not listed here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    target-branch: Development
+    commit-message:
+      prefix: "CI"
