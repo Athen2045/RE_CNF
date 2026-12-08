@@ -1714,6 +1714,86 @@ fn tint_lookup_code(t: &larp_game::hooks::TintLookup, base: usize) -> (Vec<u8>, 
     (cave, step)
 }
 
+/// `slot_ensure` as it was, and the title's lock functions and the range
+/// allocator's lock token as addresses: enter, leave, token
+/// (`larp_game::hooks::RangeAllocator`).
+static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
+static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// In place of `slot_ensure(owner, size, slot)`: the function, with the
+/// range allocator's lock held from its unlocked size check to its last
+/// allocation, so two workers cannot both allocate a slot's live node. The
+/// lock is the title's own and recursive: the frees and allocations inside
+/// take it again as they did.
+extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
+    let [lock_fn, unlock_fn, lock] = [0, 1, 2].map(|i| RANGE_LOCK[i].load(Ordering::Acquire));
+    // SAFETY: the title's function as it was and its lock functions, whose
+    // addresses were stored before the detour was placed; the arguments
+    // reach the function as its caller set them.
+    let (original, enter, leave) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(u64, u64, u64) -> u64>(
+                SLOT_ENSURE.load(Ordering::Acquire),
+            ),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(unlock_fn),
+        )
+    };
+    enter(lock);
+    let result = original(owner, size, slot);
+    leave(lock);
+    result
+}
+
+/// `LARP_RANGE_LOCK=0`: the range allocator's `slot_ensure` is left as the
+/// title has it.
+fn range_lock_on() -> bool {
+    std::env::var("LARP_RANGE_LOCK").map_or(true, |v| v.trim() != "0")
+}
+
+/// Detours the title's `slot_ensure` in the image at `base` to run under
+/// its range allocator's lock, if it is a build we have the offsets for
+/// (`larp_game::hooks::RangeAllocator`). Without it two workers can link
+/// one node twice, and the title hangs minutes to hours into play at a busy
+/// place and ends at its watchdog (`+0x2215C35`). Ported from
+/// iceboerg00/larp-amd `13750be` (VIctory pull request 466 via larp-linux,
+/// GPL-3.0-or-later). Call before the title runs.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "its race can hang the title";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    if !range_lock_on() {
+        tracing::info!("hook: range allocator left as the title has it (LARP_RANGE_LOCK=0)");
+        return;
+    }
+    for (i, rva) in [r.lock_fn, r.unlock_fn, r.lock].into_iter().enumerate() {
+        RANGE_LOCK[i].store(base + rva, Ordering::Release);
+    }
+    let f = r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; `detour` compares the entry's bytes; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensuring as *const () as usize,
+            &SLOT_ENSURE,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: range allocator's slot_ensure at title+{:#x} runs under its lock",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+}
+
 /// `LARP_TINT_EXIT=0`: the tint lookup is left as the title has it.
 fn tint_exit_on() -> bool {
     std::env::var("LARP_TINT_EXIT").map_or(true, |v| v.trim() != "0")

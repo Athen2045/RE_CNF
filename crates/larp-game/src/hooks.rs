@@ -1115,6 +1115,37 @@ pub struct TintLookup {
     pub probe: usize,
 }
 
+/// The title's range allocator with 16-bit node indices (its node array
+/// `[+0x908F020]`, 20-byte nodes on two doubly linked lists between a head
+/// and a tail sentinel; each slot's 48-byte record at `[+0x908EFF0]` names a
+/// node for each of its two ranges), and the race that breaks its lists.
+///
+/// `slot_ensure(owner, size, slot)` reads a slot's two range sizes with no
+/// lock held, then frees and allocates each range through functions that
+/// each take the allocator's lock for themselves. Two workers that ensure
+/// the same slot at once both find it too small and both allocate its node,
+/// which links a live node twice; the lists then hold a cycle (a worker
+/// walks it forever, no frame begins and the title's watchdog ends the run
+/// with its write to 0 at `+0x2215C35`) or a -1 link. Holding the
+/// allocator's own recursive lock across the whole of `slot_ensure` keeps
+/// the lists whole (`apps/larp` `hooks.rs` `range_allocator`).
+///
+/// Found and fixed in VIctory (pull request 466), ported through
+/// larp-linux and iceboerg00/larp-amd (`13750be`, GPL-3.0-or-later), for
+/// build b99f876b. Checked against that build's image: `slot_ensure`'s
+/// only caller is the call at `+0x82CD41`; the lock functions are the
+/// pager's ([`StreamPager::lock_fn`], [`StreamPager::unlock_fn`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(owner, size, slot) -> u64`.
+    pub slot_ensure: Function,
+    /// Offsets in the image of the allocator's lock token and of the
+    /// title's recursive lock's enter and leave functions.
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1190,6 +1221,7 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub tint_lookup: Option<TintLookup>,
+    pub range_allocator: Option<RangeAllocator>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -1627,6 +1659,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         cave: 0x55E_824D,
         exit: 0x50E_B910,
         probe: 0x50E_B80F,
+    }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        lock: 0x76B_8E70,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
     }),
     settings: Some(SettingsManager {
         apply: Function {

@@ -173,6 +173,11 @@
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
+//! **The cap.** Whatever the budget leaves, the kept side holds at most
+//! `LARP_KEPT_MAX_MB` (1024 MB by default; `0` keeps none): on a 16 GB
+//! card the budget alone let it reach 5 to 12 GB, and the system then moved
+//! memory out under the frame (drops). Ported from cnf-larp-amd.
+//!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
 //! whole in the front end), from its place to its release. Its bytes come
@@ -1681,6 +1686,16 @@ impl Store {
             return;
         }
         self.looked = frame;
+        // A cap on the kept side whatever the budget says
+        // ([`kept_cap`]): left to the budget alone it held 5 to 12 GB on a
+        // 16 GB card, the card filled and the system moved memory out under
+        // the frame (cnf-larp-amd Update 2, GPL-3.0-or-later).
+        let cap = kept_cap();
+        while self.kept_bytes > cap {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
@@ -1714,6 +1729,23 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The most bytes of kept textures ([`Store::trim`]): `LARP_KEPT_MAX_MB`,
+/// 1024 MB by default; `0` keeps none. Read once.
+fn kept_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = kept_cap_mb(std::env::var("LARP_KEPT_MAX_MB").ok().as_deref());
+        tracing::info!("kept textures: at most {mb} MB (LARP_KEPT_MAX_MB)");
+        mb << 20
+    })
+}
+
+/// `LARP_KEPT_MAX_MB`'s value in MB: a whole number, else the default 1024.
+fn kept_cap_mb(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1024)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -2690,5 +2722,18 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::kept_cap_mb;
+
+    #[test]
+    fn the_cap_is_read_in_mb_with_1024_by_default() {
+        assert_eq!(kept_cap_mb(None), 1024);
+        assert_eq!(kept_cap_mb(Some("2048")), 2048);
+        assert_eq!(kept_cap_mb(Some(" 0 ")), 0);
+        assert_eq!(kept_cap_mb(Some("lots")), 1024);
     }
 }

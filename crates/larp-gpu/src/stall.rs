@@ -13,6 +13,8 @@
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
+//! `LARP_STALL_STACKS=<n>` also prints every thread's stack at the first
+//! report of up to n stalls a run, 30 s apart at least ([`stacks_early`]).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 
@@ -271,7 +273,9 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
+                    if said == 1 && stacks_per_run() > 0 {
+                        stacks_early(&format!("no frame begun for {s} s (frame {frame})"));
+                    } else if said == 2 && stacks_per_run() == 0 {
                         stacks("still no frame");
                     }
                 }
@@ -302,6 +306,57 @@ fn stacks(why: &str) {
         return;
     }
     tracing::warn!("stall: {why}; every thread's stack follows (said once)");
+    dump();
+}
+
+/// How many stalls a run prints every thread's stack for, at the stall's
+/// first report (`LARP_STALL_STACKS`, 0 by default: only [`stacks`], once,
+/// at three times `LARP_STALL_S`). The title's freezes in play last about
+/// 2.5 s (2026-12-08, build b99f876b): with `LARP_STALL_S=1` or `2` they
+/// end before three times it, and the one dump went on a stall of loading,
+/// so it never showed where the title is during a freeze in play.
+fn stacks_per_run() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("LARP_STALL_STACKS").ok();
+        stacks_per_run_from(raw.as_deref())
+    })
+}
+
+fn stacks_per_run_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The least time between two of [`stacks_early`]'s dumps: loading stalls
+/// one after another, and would take every dump before play begins.
+const STACKS_APART: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a stall gets its dump: some left, and none in the last
+/// [`STACKS_APART`].
+fn stacks_turn(done: u32, per_run: u32, since_last: Option<std::time::Duration>) -> bool {
+    done < per_run && since_last.is_none_or(|d| d >= STACKS_APART)
+}
+
+/// Every thread's stack at a stall's first report, while the title is
+/// still stopped, for up to `LARP_STALL_STACKS` stalls a run. Called only
+/// from the watching thread, so its state needs no lock.
+fn stacks_early(why: &str) {
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(dump) = STACKS.get() else { return };
+    let per_run = stacks_per_run();
+    let done = DONE.load(Relaxed);
+    // A poisoned lock means a dump panicked before: dump no more.
+    let Ok(mut last) = LAST.lock() else { return };
+    if !stacks_turn(done, per_run, last.map(|t| t.elapsed())) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    DONE.store(done + 1, Relaxed);
+    tracing::warn!(
+        "stall: {why}; every thread's stack follows ({} of {per_run}, LARP_STALL_STACKS)",
+        done + 1
+    );
     dump();
 }
 
@@ -393,5 +448,27 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stacks_per_run_reads_a_count_or_none() {
+        assert_eq!(stacks_per_run_from(None), 0);
+        assert_eq!(stacks_per_run_from(Some(" 12 ")), 12);
+        assert_eq!(stacks_per_run_from(Some("lots")), 0);
+    }
+
+    #[test]
+    fn a_stall_gets_a_dump_while_some_are_left_and_apart() {
+        assert!(stacks_turn(0, 3, None));
+        assert!(!stacks_turn(0, 0, None));
+        assert!(!stacks_turn(3, 3, None));
+        assert!(!stacks_turn(1, 3, Some(Duration::from_secs(5))));
+        assert!(stacks_turn(1, 3, Some(Duration::from_secs(30))));
     }
 }
