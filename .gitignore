@@ -5,3 +5,6 @@
 /context.md
 /agents.md
 /tasks.md
+
+# Third-party runtime files for dist/pack.ps1 (pinned in dist/redist.psd1; not committed)
+/dist/redist/
