@@ -1,0 +1,137 @@
+# CI for RE:LARP.
+#
+# When it runs:
+#   - every push to Development: quick checks + Windows build, tests, clippy;
+#   - every pull request into main or Development: the same, and for PRs into
+#     main also the diagnostics build and a downloadable larp.exe;
+#   - push to main (after a merge): the full set, which also seeds the cache
+#     that pull requests into main restore from;
+#   - by hand (Actions tab → CI → Run workflow).
+#
+# fmt and clippy are ratchets (see .github/scripts/): the code base predates
+# them, so they fail only on new formatting diffs or new warnings, not on the
+# ~4,000 old diffs and 66 old warnings.
+
+name: CI
+
+on:
+  push:
+    branches: [Development, main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+  # No paths-ignore here: a required check must always report on a PR.
+  pull_request:
+    branches: [main, Development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  quick:
+    name: Format and repo hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Repo hygiene (rule 1, no game data or notes)
+        run: python3 .github/scripts/repo_hygiene.py
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Pick the base revision
+        id: base
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$PR_BASE" ]; then
+            base="$PR_BASE"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          else
+            base="$(git merge-base HEAD origin/main)"
+          fi
+          echo "Comparing against $base"
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - name: rustfmt (no new diffs)
+        env:
+          CI: "true"
+        run: python3 .github/scripts/fmt_ratchet.py --base "${{ steps.base.outputs.sha }}"
+
+  windows:
+    name: Build, test, clippy (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      # apps/larp/build.rs compiles shaders/replace with the newest dxc in the
+      # Windows Kits; show which one the runner has.
+      - name: Show dxc
+        shell: pwsh
+        run: Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" | Select-Object -Last 1 -ExpandProperty FullName
+
+      - name: Build (release)
+        run: cargo build --release -p larp --locked
+
+      - name: Test
+        run: cargo test --workspace --release --locked
+
+      - name: Clippy (no new warnings)
+        run: python .github/scripts/clippy_ratchet.py -- --workspace --release --all-targets --locked
+
+      - name: Upload larp.exe for testing
+        if: github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: larp-${{ github.sha }}
+          path: |
+            target/release/larp.exe
+            target/release/larp.pdb
+            target/shader-replace/
+          if-no-files-found: error
+          retention-days: 7
+
+  diag:
+    name: Diagnostics build (Windows)
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: diag
+
+      - name: Build (diag + diagnostics)
+        run: cargo build --profile diag -p larp --features diagnostics --locked

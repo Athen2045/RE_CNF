@@ -444,9 +444,18 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
+    sweep_with(0);
+}
+
+/// [`sweep`] with `extra` idle frames more asked of staged views: made with
+/// flights in the air, where no settle waits for them. What it lets go of
+/// otherwise is held by no list (its count of references) and goes by
+/// [`retire`], after the submissions running now. Ported from the
+/// cnf-larp-amd package (2026-12-06, GPL-3.0-or-later).
+fn sweep_with(extra: u64) {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
-    crate::descriptor::stage::sweep();
+    crate::descriptor::stage::sweep_with(extra);
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -4104,6 +4113,21 @@ impl ReadSettle {
 /// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
+
+/// Idle frames more that staged views need before a sweep made with flights
+/// in the air lets them go ([`sweep_with`]): more than the flights a
+/// present sent ahead keeps.
+const SWEEP_IN_AIR_FRAMES: u64 = 12;
+
+/// `LARP_SWEEP_SETTLE=1`: the sweep settles every flight as before (every
+/// [`SWEEP_SETTLE_MS`]). Otherwise it runs with the flights in the air: that
+/// stop of every flight every few seconds was a hitch the title waited out
+/// at its fence. Ported from the cnf-larp-amd package (2026-12-06,
+/// GPL-3.0-or-later); the same change is in iceboerg00/larp-amd 44f4e509.
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SWEEP_SETTLE").is_some_and(|v| v == "1"))
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -8514,6 +8538,12 @@ impl Host {
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_settles() {
+            // No settle: what the sweep lets go of is held by nothing in
+            // the air (references, `retire`), staged views with
+            // `SWEEP_IN_AIR_FRAMES` idle frames more.
+            sweep_with(SWEEP_IN_AIR_FRAMES);
+            SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
@@ -12107,6 +12137,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            crate::descriptor::views_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

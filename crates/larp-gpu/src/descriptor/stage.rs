@@ -2111,7 +2111,12 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
-pub(crate) fn sweep() {
+///
+/// `extra` more idle frames are asked of a view before it is let go: 0
+/// after a settle, a margin for a sweep made while flights are in the air
+/// (`crate::host`'s sweep without a settle; ported from the cnf-larp-amd
+/// package, 2026-12-06, GPL-3.0-or-later).
+pub(crate) fn sweep_with(extra: u64) {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
@@ -2128,7 +2133,10 @@ pub(crate) fn sweep() {
                     continue;
                 }
                 let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                if key != 0
+                    && (used + IDLE_FRAMES + extra >= now
+                        || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err())
+                {
                     continue;
                 }
                 if key != 0 {
@@ -2161,7 +2169,9 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                // (The margin too: the fork left it off here; it costs
+                // only frames of keeping.)
+                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES + extra < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
