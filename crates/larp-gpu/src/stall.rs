@@ -254,33 +254,35 @@ pub(crate) fn start() {
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
-            let mut frame = crate::frame::current();
-            let mut since = std::time::Instant::now();
-            // Said at the time, and once more at three times it (what
-            // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                COARSE.store(now_ms(), Relaxed);
-                crate::host::tick();
-                let now = crate::frame::current();
-                if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
-                    continue;
-                }
-                let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
-                    said += 1;
-                    say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 1 && stacks_per_run() > 0 {
-                        stacks_early(&format!("no frame begun for {s} s (frame {frame})"));
-                    } else if said == 2 && stacks_per_run() == 0 {
-                        stacks("still no frame");
+        let _ = std::thread::Builder::new()
+            .name("larp-stall".into())
+            .spawn(|| {
+                let mut frame = crate::frame::current();
+                let mut since = std::time::Instant::now();
+                // Said at the time, and once more at three times it (what
+                // moved between the two tells a slow wait from a stuck one).
+                let mut said = 0;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    COARSE.store(now_ms(), Relaxed);
+                    crate::host::tick();
+                    let now = crate::frame::current();
+                    if now != frame {
+                        (frame, since, said) = (now, std::time::Instant::now(), 0);
+                        continue;
+                    }
+                    let s = since.elapsed().as_secs();
+                    if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                        said += 1;
+                        say(&format!("no frame begun for {s} s (frame {frame})"));
+                        if said == 1 && stacks_per_run() > 0 {
+                            stacks_early(&format!("no frame begun for {s} s (frame {frame})"));
+                        } else if said == 2 && stacks_per_run() == 0 {
+                            stacks("still no frame");
+                        }
                     }
                 }
-            }
-        });
+            });
     });
 }
 

@@ -23,6 +23,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod bigframe;
 mod byteviews;
 pub mod nvprofile;
 mod pix;

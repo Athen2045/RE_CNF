@@ -2897,6 +2897,15 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        if crate::bigframe::on() {
+            let targets = if compute { 0 } else { self.targets_key | 2 };
+            crate::bigframe::bound(
+                p.pso.as_raw() as u64 | 1,
+                || crate::cardzones::pipeline(p),
+                targets,
+                || self.targets_name(),
+            );
+        }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
