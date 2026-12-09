@@ -264,15 +264,15 @@ pub(crate) fn skipped() {
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work
-/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
-/// texture state or bottom-of-pipe write; barriers on no texture and state
-/// alone do not count).
+/// by `crate::host::HostList::untouched` and left out of their submission
+/// (`LARP_SKIP_EMPTY_LISTS`: also no barrier, query or work of the layer's
+/// own recorded straight onto them).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// A host list with no work by that measure was sent (diagnostics).
+/// A title list with no work by that measure was left out (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn sent_untouched() {
+pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 

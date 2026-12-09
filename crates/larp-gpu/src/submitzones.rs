@@ -21,6 +21,10 @@
 //! said apart as well. This answers where the title's `ExecuteCommandLists`
 //! spends its time (~19 ms a frame on its submitting thread in play, run of
 //! 2026-12-09) without a Tracy build. Off, it is one relaxed load a call.
+//! The report adds the threads up: in run 11 (2026-12-09, build b99f876b)
+//! 18 ms a frame in all, of which `land` (4.3 ms) runs on the lander's own
+//! thread, off the title's path, and `small_send` (3.4 ms) then also held
+//! the fed heap's and the sparse sends, now places of their own.
 
 use larp_tracy::Zone;
 use std::cell::{Cell, RefCell};
@@ -54,7 +58,15 @@ pub(crate) enum Place {
     Snapshots,
     PiecesSend,
     TextureSend,
+    /// Buffer objects the lists used under an open write lock
+    /// (`crate::bufobj::lock_event`, `crate::shadow::object_written`).
+    ObjectUses,
+    /// Taken buffers' and buffer objects' bytes (`crate::shadow::owned_sends`).
     SmallSend,
+    /// The fed heap's copies (`crate::heapfeed::send`).
+    HeapfeedSend,
+    /// Tile mappings of reserved buffers (`crate::sparse::send`).
+    SparseSend,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -147,7 +159,10 @@ fn name(place: Place) -> &'static str {
         Place::Snapshots => "submit: snapshots",
         Place::PiecesSend => "submit: pieces_send",
         Place::TextureSend => "submit: texture_send",
+        Place::ObjectUses => "submit: object_uses",
         Place::SmallSend => "submit: small_send",
+        Place::HeapfeedSend => "submit: heapfeed_send",
+        Place::SparseSend => "submit: sparse_send",
         Place::CardBefore => "submit: card_before",
         Place::Execute => "submit: execute and signal",
         Place::After => "submit: after the send",
@@ -228,7 +243,10 @@ const PLACE_NAMES: [Place; PLACES] = [
     Place::Snapshots,
     Place::PiecesSend,
     Place::TextureSend,
+    Place::ObjectUses,
     Place::SmallSend,
+    Place::HeapfeedSend,
+    Place::SparseSend,
     Place::CardBefore,
     Place::Execute,
     Place::After,
@@ -262,7 +280,10 @@ fn of(place: Place) -> Zone {
         Place::Snapshots => at!("submit: snapshots"),
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
+        Place::ObjectUses => at!("submit: object_uses"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapfeedSend => at!("submit: heapfeed_send"),
+        Place::SparseSend => at!("submit: sparse_send"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),

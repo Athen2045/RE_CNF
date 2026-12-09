@@ -5,6 +5,14 @@
 //! Submissions are sent ahead and land on a thread of their own ([`late`]);
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
+//!
+//! A title list that recorded nothing is left out of its submission
+//! (`LARP_SKIP_EMPTY_LISTS`, on unless `0` or `off`): no step, no named
+//! texture, no barrier, query or ray-tracing work of the layer's own on
+//! it ([`HostList::skippable`]); its allocator is reset as a sent one's.
+//! The layer's own lists are always sent. Ported from larpcity/larp d964563 (2026-12-08, GPL-3.0-or-later); the
+//! ray-tracing and DLSS-FG marks are ours (our `crate::rt` and
+//! `crate::dlssfg` record straight onto title lists).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1684,6 +1692,13 @@ pub(crate) struct HostList {
     refresh_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// A barrier, ray-tracing build or copy of the layer's own was
+    /// recorded straight onto the list since its reset: work that names no
+    /// texture and defers no step, so [`HostList::skippable`] sees it here.
+    direct: std::sync::atomic::AtomicBool,
+    /// The host side of a title list (`crate::list`); the layer's own lists
+    /// are never left out of a submission.
+    title: bool,
     /// The title's occlusion queries recorded into it (`crate::query`).
     queries: crate::query::OnList,
     /// Its timestamps of the card's clock, for the profiler's zones
@@ -5918,6 +5933,8 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
+                direct: std::sync::atomic::AtomicBool::new(false),
+                title: false,
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
@@ -8708,7 +8725,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch);
+            let had_steps = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -8727,11 +8744,19 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else {
+            } else if !own
+                && !had_steps
+                && skip_empty_lists()
+                && !crate::pix::capturing()
+                && list.skippable()
+            {
+                // A title list that recorded nothing: left out, kept in
+                // `runs` for its allocator's reset (`LARP_SKIP_EMPTY_LISTS`).
+                // Its card marks were never written: none are read back.
                 #[cfg(feature = "diagnostics")]
-                if list.untouched() {
-                    crate::allocators::sent_untouched();
-                }
+                crate::allocators::skipped_untouched();
+                list.zones.reset();
+            } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -8787,6 +8812,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        crate::submitzones::to(crate::submitzones::Place::ObjectUses);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -8823,12 +8849,14 @@ impl Host {
         // The fed heap's copies (`crate::heapfeed`), whichever threads
         // queued them: to the copy queue, and this submission's lists behind
         // them where they are sent ([`Host::behind_copies`]).
+        crate::submitzones::to(crate::submitzones::Place::HeapfeedSend);
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::SparseSend);
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
@@ -9533,6 +9561,7 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
+        self.direct.store(false, Ordering::Relaxed);
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9967,6 +9996,30 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// The host side of a title list (`crate::list`): one
+    /// [`Host::submit`] may leave out when it recorded nothing.
+    pub(crate) fn mark_title(&mut self) {
+        self.title = true;
+    }
+
+    /// A barrier, ray-tracing build or copy of the layer's own went straight
+    /// onto the list ([`HostList::skippable`]).
+    pub(crate) fn noted_direct(&self) {
+        self.direct.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the title list may be left out of its submission: nothing
+    /// recorded does work ([`HostList::untouched`], whose steps part the
+    /// caller read from [`HostList::run_deferred`]), and no barrier, query
+    /// or work of the layer's own went straight onto it.
+    fn skippable(&self) -> bool {
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        self.title
+            && !self.direct.load(Ordering::Relaxed)
+            && !self.queries.has_work()
+            && named.is_empty()
     }
 
     /// Notes a pipeline the list binds.
@@ -10715,14 +10768,25 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    /// Returns whether the list had any step, before the steps ran
+    /// ([`HostList::skippable`]).
+    fn run_deferred(&self, batch: &mut Batch) -> bool {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
+        let had_steps = {
             let mut deferred = self.deferred();
+            let had = !(deferred.copies.is_empty()
+                && deferred.uploads.is_empty()
+                && deferred.kept.is_empty()
+                && deferred.copies_held.is_empty()
+                && deferred.held.is_empty()
+                && deferred.textures.is_empty()
+                && deferred.writes.is_empty()
+                && deferred.backs.is_empty()
+                && deferred.at_close.is_empty());
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
             deferred.at_close.run(false);
@@ -10737,7 +10801,8 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-        }
+            had
+        };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
@@ -10938,6 +11003,7 @@ impl HostList {
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        had_steps
     }
 }
 
@@ -13372,5 +13438,39 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+/// Whether a title list that recorded nothing is left out of its
+/// submission (`LARP_SKIP_EMPTY_LISTS`, on unless `0` or `off`; the
+/// module's doc).
+fn skip_empty_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_SKIP_EMPTY_LISTS").ok().as_deref());
+        tracing::info!(on, "host: title lists that recorded nothing are left out of their submission (LARP_SKIP_EMPTY_LISTS)");
+        on
+    })
+}
+
+/// A switch's value: unset, or anything but `0` / `off` (trimmed: a `.cmd`'s
+/// `set X=0 ` keeps the space).
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        v != "0" && !v.eq_ignore_ascii_case("off")
+    })
+}
+
+#[cfg(test)]
+mod skip_tests {
+    #[test]
+    fn skipping_is_on_unless_turned_off() {
+        use super::switch_on;
+        assert!(switch_on(None));
+        assert!(switch_on(Some("1")));
+        assert!(!switch_on(Some("0")));
+        assert!(!switch_on(Some("0 ")));
+        assert!(!switch_on(Some("Off")));
     }
 }
