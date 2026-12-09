@@ -28,6 +28,13 @@
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
+//!
+//! A graphics pipeline a draw of an earlier run asked for is kept once
+//! made, as if asked for already ([`keep_drawn`], `LARP_KEEP_DRAWN`): the
+//! drawn list is written beside the blobs (`super::created::note_drawn`).
+//! Released, it would be made again from its blob on the title's thread at
+//! its first draw of the session (run 11, 2026-12-09, build b99f876b: 16
+//! waits of 0.4 to 1.5 s at 9 moments in 45 minutes of play).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -136,7 +143,10 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One a draw of an earlier run asked for is made and kept, as if
+        // asked for already ([`drawn_before`]).
+        let drawn = !self.computes() && drawn_before(&self.key);
+        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -157,7 +167,13 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        if drawn
+            && made.is_some()
+            && (KEPT_DRAWN.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(COMMIT_CHECK_EVERY)
+        {
+            refresh_commit_guard();
+        }
+        let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -295,6 +311,138 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Of [`KEPT_FOR_DRAWS`]: kept from their making on because a draw of an
+/// earlier run asked for them ([`drawn_before`]).
+static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_KEEP_DRAWN` (on by default; `0` or `off` turns it off): the
+/// graphics pipelines draws ask for are listed on disk
+/// (`super::created::note_drawn`), and at the next start each listed one is
+/// kept once made instead of being released for its blob. Released, the
+/// first draw with it makes it again from the blob on the title's thread
+/// (larp-amd measured 1.6 to 2 ms each, some 1,450 at a world's entry and
+/// at scene cuts; our run 11 saw waits of 0.4 to 1.5 s in play). Kept, each
+/// holds its driver code in memory for the run (at most
+/// `created::DRAWN_CAP`). Not part of the shader cache's key: the
+/// translation does not change. Ported from larp-amd 4ea01a7 and 3408d50
+/// (2026-12-06, GPL-3.0-or-later).
+fn keep_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_keep_drawn(std::env::var("LARP_KEEP_DRAWN").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: the ones draws asked for in earlier runs kept once made (LARP_KEEP_DRAWN)"
+        );
+        on
+    })
+}
+
+fn parse_keep_drawn(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        v != "0" && !v.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Whether a draw of an earlier run asked for the graphics pipeline with
+/// `key` (the list `super::created::drawn` reads once, at the first ask),
+/// and keeping it is not paused ([`refresh_commit_guard`]).
+fn drawn_before(key: &str) -> bool {
+    !COMMIT_LOW.load(Ordering::Relaxed) && drawn_list().contains(key)
+}
+
+/// Below this much Windows commit headroom (the commit limit, RAM and page
+/// file, less what every process has committed) no more drawn pipelines
+/// are kept for the rest of the run: the ones kept stay, the rest are
+/// released for their blob as without `LARP_KEEP_DRAWN`. A 16 GB PC with
+/// the page file Windows sizes has far less headroom than this machine's
+/// (54 GB limit, ~28 GB committed by the title in run 11), and running out
+/// of commit fails the title's own allocations. Ported from larpcity/larp
+/// 0ef11a7 (2026-12-06, GPL-3.0-or-later): their floor and stride.
+const COMMIT_FLOOR: u64 = 4 << 30;
+/// Kept drawn pipelines between two looks at the headroom.
+const COMMIT_CHECK_EVERY: u64 = 64;
+
+/// Keeping drawn pipelines is paused ([`refresh_commit_guard`]).
+static COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+
+/// Looks at the commit headroom, and pauses keeping drawn pipelines for
+/// the rest of the run when it is below [`COMMIT_FLOOR`] (said once).
+fn refresh_commit_guard() {
+    if COMMIT_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some((used, limit)) = system_commit() else {
+        return;
+    };
+    let headroom = limit.saturating_sub(used);
+    if commit_low(headroom) && !COMMIT_LOW.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            used_mib = used >> 20,
+            limit_mib = limit >> 20,
+            headroom_mib = headroom >> 20,
+            floor_mib = COMMIT_FLOOR >> 20,
+            "pipelines: Windows commit headroom fell below the floor; no more drawn pipelines are \
+             kept this run (LARP_KEEP_DRAWN)"
+        );
+    }
+}
+
+fn commit_low(headroom: u64) -> bool {
+    headroom < COMMIT_FLOOR
+}
+
+/// The system's committed bytes and commit limit (`K32GetPerformanceInfo`).
+fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
+    let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: a plain struct of integers; all zeros is a valid value.
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size;
+    // SAFETY: the buffer and its size describe a writable
+    // PERFORMANCE_INFORMATION.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0
+        || info.PageSize == 0
+        || info.CommitLimit == 0
+    {
+        return None;
+    }
+    let page = info.PageSize as u64;
+    Some((
+        (info.CommitTotal as u64).saturating_mul(page),
+        (info.CommitLimit as u64).saturating_mul(page),
+    ))
+}
+
+/// The keys of the graphics pipelines draws of earlier runs asked for
+/// (empty with `LARP_KEEP_DRAWN` off), read once.
+fn drawn_list() -> &'static HashSet<String> {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(|| {
+        if !keep_drawn() {
+            return HashSet::new();
+        }
+        let (drawn, session) = super::created::drawn();
+        if let Some((used, limit)) = system_commit() {
+            tracing::info!(
+                used_mib = used >> 20,
+                limit_mib = limit >> 20,
+                floor_mib = COMMIT_FLOOR >> 20,
+                "pipelines: Windows commit at the start of keeping drawn pipelines"
+            );
+        }
+        refresh_commit_guard();
+        tracing::info!(
+            count = drawn.len(),
+            session,
+            "pipelines: those draws of earlier runs asked for are kept once made"
+        );
+        drawn
+    })
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -316,10 +464,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
+        // The next start keeps it once made ([`drawn_before`]).
+        if !p.computes() && keep_drawn() {
+            super::created::note_drawn(&p.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1266,6 +1419,7 @@ fn say_drained() {
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
@@ -1297,5 +1451,27 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn keep_drawn_is_on_unless_turned_off() {
+        assert!(parse_keep_drawn(None));
+        assert!(parse_keep_drawn(Some("1")));
+        assert!(!parse_keep_drawn(Some("0")));
+        assert!(!parse_keep_drawn(Some(" OFF ")));
+    }
+
+    #[test]
+    fn keeping_pauses_below_the_commit_floor() {
+        assert!(commit_low(0));
+        assert!(commit_low(COMMIT_FLOOR - 1));
+        assert!(!commit_low(COMMIT_FLOOR));
+        assert!(!commit_low(20 << 30));
+    }
+
+    #[test]
+    fn system_commit_reads_a_limit_above_what_is_used() {
+        let (used, limit) = system_commit().expect("K32GetPerformanceInfo answers");
+        assert!(used > 0 && limit >= used);
     }
 }

@@ -25,10 +25,12 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Four files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`DRAWN_FILE`]: the keys of the graphics pipelines a draw asked for
+//! ([`note_drawn`], `LARP_KEEP_DRAWN`, `make::keep_drawn`). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
@@ -42,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -58,6 +60,18 @@ const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// The keys of the graphics pipelines a draw asked for ([`note_drawn`]):
+/// the next start keeps them once made (`make::drawn_before`). A line is
+/// the key and the session it was last drawn in (`<key> <session>`); a
+/// line without the number counts as this session's ([`drawn_list`]).
+/// Ported from larp-amd 4ea01a7 and 3408d50 (2026-12-06, GPL-3.0-or-later).
+const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The most entries the drawn list keeps, the most recently drawn first:
+/// each kept pipeline holds its driver code in memory for the run (larp-amd
+/// measured some 150 to 200 KB of the host's and 70 KB of the card's each).
+const DRAWN_CAP: usize = 6000;
+/// Sessions an entry of the drawn list stays without being drawn again.
+const DRAWN_AGE: u32 = 10;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -143,7 +157,8 @@ impl Record {
 
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
-/// by hash); and the pipelines a draw asked a quad mask variant of.
+/// by hash); the pipelines a draw asked a quad mask variant of; and the
+/// graphics pipelines a draw asked for.
 #[derive(Default)]
 struct Noted {
     keys: HashSet<String>,
@@ -152,6 +167,8 @@ struct Noted {
     fresh_shaders: Vec<(String, Vec<u8>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
+    drawn: HashSet<String>,
+    fresh_drawn: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -188,13 +205,31 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
+/// A draw asked for the graphics pipeline with `key` (its first ask in
+/// this run, `make::ready`).
+pub(crate) fn note_drawn(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.drawn.insert(key.to_owned()) {
+        noted.fresh_drawn.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty())
+        .is_some_and(|n| {
+            !n.fresh.is_empty()
+                || !n.fresh_shaders.is_empty()
+                || !n.fresh_quads.is_empty()
+                || !n.fresh_drawn.is_empty()
+        })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -206,6 +241,9 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    /// The drawn list was written anew this run (its aged and capped
+    /// entries, [`drawn_kept`]); later saves append.
+    drawn_rewritten: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -238,16 +276,21 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    let (fresh, fresh_shaders, fresh_quads) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
+            std::mem::take(&mut noted.fresh_drawn),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+    {
         return None;
     }
     let disk = disk.get_or_insert_with(|| {
@@ -259,16 +302,21 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             shaders: stored.into_keys().collect(),
             shaders_whole,
             quads: quads(),
+            drawn_rewritten: false,
         }
     });
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>| {
+    // Each pipeline once a run (`note_drawn`), listed already or not: its
+    // line with this session's number keeps it from ageing.
+    let new_drawn = fresh_drawn;
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
+            noted.fresh_drawn.extend(new_drawn);
         }
     };
     if !new_shaders.is_empty() {
@@ -278,7 +326,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
                 disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads);
+                put_back(new_shaders, new, new_quads, new_drawn);
                 return Some(Err(e));
             }
         }
@@ -287,7 +335,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match append(&dir.join(FILE), disk.whole, TAG, &new) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads);
+                put_back(Vec::new(), new, new_quads, new_drawn);
                 return Some(Err(e));
             }
         }
@@ -301,7 +349,48 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads);
+                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                return Some(Err(e));
+            }
+        }
+    }
+    if !new_drawn.is_empty() {
+        let (kept, session) = drawn_kept();
+        let lines = |entries: &mut dyn Iterator<Item = (&str, u32)>| {
+            entries
+                .map(|(key, session)| format!("{key} {session}\n"))
+                .collect::<String>()
+        };
+        let fresh_lines = lines(&mut new_drawn.iter().map(|key| (key.as_str(), *session)));
+        // The run's first write puts the aged and capped list in place of
+        // the file (whole, then renamed over it), and this session's lines
+        // behind it; later writes append.
+        let written = if disk.drawn_rewritten {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(DRAWN_FILE))
+                .and_then(|mut f| f.write_all(fresh_lines.as_bytes()))
+        } else {
+            let mut text = lines(&mut kept.iter().map(|(key, session)| (key.as_str(), *session)));
+            text.push_str(&fresh_lines);
+            let whole = dir.join(format!("{DRAWN_FILE}.new"));
+            std::fs::write(&whole, text)
+                .and_then(|()| std::fs::rename(&whole, dir.join(DRAWN_FILE)))
+        };
+        match written {
+            Ok(()) => {
+                tracing::info!(
+                    new = new_drawn.len(),
+                    kept_from_earlier_sessions = kept.len(),
+                    session,
+                    rewritten = !disk.drawn_rewritten,
+                    "pipelines: the ones draws asked for are listed for the next start (LARP_KEEP_DRAWN)"
+                );
+                disk.drawn_rewritten = true;
+            }
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
                 return Some(Err(e));
             }
         }
@@ -330,6 +419,69 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+}
+
+/// The keys of the graphics pipelines a draw of an earlier run asked for
+/// and the list keeps ([`drawn_kept`]), and this session's number.
+pub(crate) fn drawn() -> (HashSet<String>, u32) {
+    let (kept, session) = drawn_kept();
+    (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
+}
+
+/// The drawn list as this run reads it once ([`drawn_list`] of
+/// [`DRAWN_FILE`]): what it keeps, and this session's number. The run's
+/// first save writes it back so ([`save`]).
+fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
+    static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        let text = super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
+            .unwrap_or_default();
+        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+    })
+}
+
+/// Reads the drawn list's `text`: each key with the last session it was
+/// drawn in (the highest of its lines), this session's number (one above
+/// the highest in the text), the entries drawn in the last `age` sessions,
+/// and of those the `cap` most recently drawn (of one session, the later
+/// lines). A line without a number counts as this session's; a line a
+/// kill cut short is a key no pipeline has, kept until it ages.
+fn drawn_list(text: &str, cap: usize, age: u32) -> (Vec<(String, u32)>, u32) {
+    let lines: Vec<(&str, Option<u32>)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let key = parts.next()?;
+            Some((key, parts.next().and_then(|n| n.parse::<u32>().ok())))
+        })
+        .collect();
+    let session = lines
+        .iter()
+        .filter_map(|&(_, n)| n)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    // Each key's last session and its last line.
+    let mut last: HashMap<&str, (u32, usize)> = HashMap::new();
+    for (at, &(key, n)) in lines.iter().enumerate() {
+        let n = n.unwrap_or(session);
+        let entry = last.entry(key).or_insert((n, at));
+        *entry = (entry.0.max(n), at);
+    }
+    let mut kept: Vec<(&str, u32, usize)> = last
+        .into_iter()
+        .filter(|&(_, (n, _))| session - n.min(session) <= age)
+        .map(|(key, (n, at))| (key, n, at))
+        .collect();
+    kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    kept.truncate(cap);
+    (
+        kept.into_iter()
+            .map(|(key, n, _)| (key.to_owned(), n))
+            .collect(),
+        session,
+    )
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
@@ -483,4 +635,44 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drawn_list;
+
+    #[test]
+    fn drawn_list_reads_lines_without_a_number_as_this_session() {
+        let (kept, session) = drawn_list("a\nb\n", 10, 2);
+        assert_eq!(session, 1);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|(_, n)| *n == 1));
+    }
+
+    #[test]
+    fn drawn_list_keeps_a_key_by_its_last_session() {
+        let (kept, session) = drawn_list("a 1\nb 2\na 3\n", 10, 5);
+        assert_eq!(session, 4);
+        assert_eq!(kept, vec![("a".to_owned(), 3), ("b".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn drawn_list_drops_entries_not_drawn_for_more_than_its_age() {
+        // Session 13: `old` was last drawn 12 sessions ago, `new` 1.
+        let (kept, session) = drawn_list("old 1\nnew 12\n", 10, 10);
+        assert_eq!(session, 13);
+        assert_eq!(kept, vec![("new".to_owned(), 12)]);
+    }
+
+    #[test]
+    fn drawn_list_caps_at_the_most_recently_drawn() {
+        let (kept, _) = drawn_list("a 1\nb 2\nc 2\nd 3\n", 2, 10);
+        // Session 3 first, then of session 2 the later line.
+        assert_eq!(kept, vec![("d".to_owned(), 3), ("c".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn drawn_list_of_nothing_is_empty_and_session_one() {
+        assert_eq!(drawn_list("", 10, 10), (Vec::new(), 1));
+    }
 }
