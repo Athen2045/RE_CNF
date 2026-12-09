@@ -242,13 +242,8 @@ pub fn ask(count: u32) -> u32 {
 /// can generate, else FSR), from any thread at any time; taken at the
 /// title's next present.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=2)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    // Only 1 and 2 name a generator; anything else is the default (0).
+    ASKED_GENERATOR.store(which.filter(|n| (1..=2).contains(n)).unwrap_or(0), Relaxed);
 }
 
 /// For the settings menu: how frame generation stands against what was

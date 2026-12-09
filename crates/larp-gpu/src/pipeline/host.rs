@@ -531,7 +531,6 @@ pub(crate) struct HostPipeline {
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with

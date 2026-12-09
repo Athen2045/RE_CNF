@@ -327,6 +327,9 @@ pub(crate) fn submission() -> Opened {
 }
 
 impl Drop for Opened {
+    // Zones have a `Drop` only with the `tracy` feature: these drops end them
+    // in order there, and are no-ops without it.
+    #[allow(clippy::drop_non_drop)]
     fn drop(&mut self) {
         // Its last stage ends; the place it interrupted goes on from now.
         if let Some(outer) = self.timed.take() {
@@ -345,6 +348,9 @@ impl Drop for Opened {
 }
 
 /// The next stage of a submission (or the next part of a place).
+// Zones have a `Drop` only with the `tracy` feature: these drops end them
+// in order there, and are no-ops without it.
+#[allow(clippy::drop_non_drop)]
 pub(crate) fn to(place: Place) {
     // (Only inside a timed place: a stage outside one is not this thread's
     // submit path.)

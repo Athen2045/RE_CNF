@@ -384,8 +384,8 @@ impl Runs {
 }
 
 /// The pool's ranges: free ones by offset, and what is in use (for the report).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 struct Pool {
+    #[cfg(feature = "diagnostics")]
     size: u64,
     /// The pool's buffer where it is reserved.
     sparse: Option<Arc<Sparse>>,
@@ -402,6 +402,7 @@ struct Pool {
 impl Pool {
     fn new(size: u64, sparse: Option<Arc<Sparse>>) -> Pool {
         Pool {
+            #[cfg(feature = "diagnostics")]
             size,
             sparse,
             free: Runs::new(size),
@@ -724,6 +725,8 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
+        // (Not a needless return: diagnostics builds count the rest below.)
+        #[cfg(feature = "diagnostics")]
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1218,9 +1221,7 @@ struct Slabs {
     by_id: BTreeMap<u64, Slab>,
     next: u64,
     /// Leases alive and their bytes, for the report.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leases: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leased: u64,
 }
 
@@ -1351,7 +1352,6 @@ struct Block {
     /// buffer's chunk).
     width: u64,
     /// The title's arena lies over it (seen when a build or copy was given a range of it).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     arena: bool,
 }
 

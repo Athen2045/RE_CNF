@@ -137,9 +137,9 @@ const LEAVE_WORDS: [&str; LEAVES] = [
 pub(crate) struct Object {
     pub(crate) start: usize,
     pub(crate) len: usize,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     bind: u16,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     mem_flags: u16,
     heap: Heap,
     /// 0 while in the class, else the [`Leave`] it left by.
@@ -155,7 +155,6 @@ pub(crate) struct Object {
     /// which names it, not at `gbuf_release_parts`.
     borrowed: bool,
     /// Its copy was made (its first use).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
@@ -171,6 +170,7 @@ impl Object {
     /// creator's bind and mem_flags; `by_api`: the API's creation inside
     /// the title's call registers it; `borrowed`: its memory is the
     /// caller's.
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     pub(crate) fn new(
         start: usize,
         len: usize,
@@ -183,7 +183,9 @@ impl Object {
         Arc::new(Object {
             start,
             len,
+            #[cfg(feature = "diagnostics")]
             bind,
+            #[cfg(feature = "diagnostics")]
             mem_flags,
             heap,
             left: AtomicU8::new(0),
@@ -665,7 +667,7 @@ fn add(what: usize, n: u64) {
 // ----- The miss count -----
 
 /// What an address the miss count found is.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum Miss {

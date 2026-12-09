@@ -81,7 +81,7 @@ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn kept() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -918,13 +918,6 @@ pub(crate) fn save_lists_soon() {
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
     blobs::removal_note()
-}
-
-/// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
-/// stall observer calls it once a run, at its second report of a stall
-/// (`crate::stall`).
-pub fn stacks_at_stall(dump: fn()) {
-    crate::stall::stacks_with(dump);
 }
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

@@ -13,8 +13,9 @@
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
-//! `LARP_STALL_STACKS=<n>` also prints every thread's stack at the first
-//! report of up to n stalls a run, 30 s apart at least ([`stacks_early`]).
+//! It also prints every thread's stack at the first report of up to
+//! `LARP_STALL_STACKS` stalls a run (1 by default, 0 for none), 30 s apart
+//! at least ([`stacks_early`]).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 
@@ -275,10 +276,8 @@ pub(crate) fn start() {
                     if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                         said += 1;
                         say(&format!("no frame begun for {s} s (frame {frame})"));
-                        if said == 1 && stacks_per_run() > 0 {
+                        if said == 1 {
                             stacks_early(&format!("no frame begun for {s} s (frame {frame})"));
-                        } else if said == 2 && stacks_per_run() == 0 {
-                            stacks("still no frame");
                         }
                     }
                 }
@@ -287,36 +286,26 @@ pub(crate) fn start() {
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
-/// [`stacks_with`]).
+/// [`stacks_at_stall`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Keeps `dump` for [`stacks`].
-pub(crate) fn stacks_with(dump: fn()) {
+/// `dump` prints every thread's stack (`larp_loader::dump_stacks`): where
+/// each thread waits during a stall (at a lock of ours, the title's, or in
+/// the system). A title that has stopped for good says nothing else, and
+/// no debugger attaches from outside under Proton. `LARP_STACKS`
+/// (diagnostics builds) prints them at set times as well.
+pub fn stacks_at_stall(dump: fn()) {
     let _ = STACKS.set(dump);
 }
 
-/// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
-/// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
-/// builds) prints them at set times instead.
-fn stacks(why: &str) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(dump) = STACKS.get() else { return };
-    if DONE.swap(true, Relaxed) {
-        return;
-    }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    dump();
-}
-
 /// How many stalls a run prints every thread's stack for, at the stall's
-/// first report (`LARP_STALL_STACKS`, 0 by default: only [`stacks`], once,
-/// at three times `LARP_STALL_S`). The title's freezes in play last about
-/// 2.5 s (2026-12-08, build b99f876b): with `LARP_STALL_S=1` or `2` they
-/// end before three times it, and the one dump went on a stall of loading,
-/// so it never showed where the title is during a freeze in play.
+/// first report (`LARP_STALL_STACKS`, 1 by default, 0 for none). At the
+/// first report, not later: the title's watchdog ends a process whose
+/// heartbeat stood still for 30 s (`larp_loader` `HEARTBEAT`, build
+/// b99f876b), so a dump at three times the default `LARP_STALL_S` (60 s)
+/// came after the kill and never showed a real hang (2026-12-09). And the
+/// freezes in play last about 2.5 s: with `LARP_STALL_S=1` or `2` only the
+/// first report falls inside one.
 fn stacks_per_run() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -326,7 +315,7 @@ fn stacks_per_run() -> u32 {
 }
 
 fn stacks_per_run_from(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
 }
 
 /// The least time between two of [`stacks_early`]'s dumps: loading stalls
@@ -460,9 +449,10 @@ mod tests {
 
     #[test]
     fn stacks_per_run_reads_a_count_or_none() {
-        assert_eq!(stacks_per_run_from(None), 0);
+        assert_eq!(stacks_per_run_from(None), 1);
         assert_eq!(stacks_per_run_from(Some(" 12 ")), 12);
-        assert_eq!(stacks_per_run_from(Some("lots")), 0);
+        assert_eq!(stacks_per_run_from(Some("0")), 0);
+        assert_eq!(stacks_per_run_from(Some("lots")), 1);
     }
 
     #[test]

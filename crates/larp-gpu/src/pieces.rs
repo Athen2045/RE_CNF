@@ -223,9 +223,9 @@ struct Piece {
     system: usize,
     used: usize,
     object: usize,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     bind: u16,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
@@ -644,6 +644,7 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// are now on their way up. None for memory outside the arena, and
 /// (counted) when the card or the range has no room: the buffer is then
 /// served from title memory as any other.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -709,7 +710,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 system,
                 used: len,
                 object,
+                #[cfg(feature = "diagnostics")]
                 bind,
+                #[cfg(feature = "diagnostics")]
                 kind,
                 written: false,
                 span,

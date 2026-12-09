@@ -688,17 +688,13 @@ struct Entry {
     /// The first level its last event showed.
     first: u32,
     /// Its last event's number ([`SERIAL`]) and kind ([`NEW`] and the others).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     serial: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     /// For the check: the hash of the bytes read for its last upload, and
     /// the frame of its last event.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     hash: Option<blake3::Hash>,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
     /// With the check: the title's return chain of its last event.
     #[cfg(feature = "diagnostics")]
@@ -728,7 +724,7 @@ struct Registry {
     /// ([`handle_shows`], [`handle_sent`]).
     waiting: BTreeMap<u64, Vec<Entry>>,
     /// Where the check goes on.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     cursor: u64,
 }
 
@@ -797,7 +793,7 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 struct Pending {
     late: Arc<Late>,
     /// The frame its event came in.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     frame: u64,
 }
 
@@ -1415,7 +1411,13 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| {
+            q.uploads.push(Pending {
+                late: late.clone(),
+                #[cfg(feature = "diagnostics")]
+                frame,
+            })
+        });
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -1724,9 +1726,9 @@ struct Held {
     key: u64,
     hosted: Arc<Hosted>,
     /// Submissions started and the frame when the hold began.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     started: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     frame: u64,
     /// The drain is making it now ([`due`]).
     due: bool,
@@ -2086,7 +2088,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                     Held {
                         key,
                         hosted: new,
+                        #[cfg(feature = "diagnostics")]
                         started: crate::host::started(),
+                        #[cfg(feature = "diagnostics")]
                         frame: crate::frame::current(),
                         due: false,
                         nothing: class == SHOWED_NOTHING,
@@ -2352,7 +2356,9 @@ pub fn unmapped(at: usize, len: usize) {
 /// slot back ([`slot_returning`]). Where `desc_view_pool_free` is not
 /// detoured this is never called.
 pub(crate) fn slot_freed(handle: u64) {
+    #[cfg(feature = "diagnostics")]
     let began = crate::host::started();
+    #[cfg(feature = "diagnostics")]
     let frame = crate::frame::current();
     let showed = with_registry(|r| {
         r.written.remove(&handle);
@@ -2369,14 +2375,23 @@ pub(crate) fn slot_freed(handle: u64) {
         let showed = shows.or(lingering);
         // Under the registry's lock: a making judges the slot under it too.
         let mut freed = freed();
-        if freed.contains_key(&handle) {
+        match freed.entry(handle) {
             // Freed again while held back from the pool: the title freed
             // it twice (must be 0).
-            add(FREED_RENEWED, 1);
-        } else if let Some(hosted) = &showed {
-            freed.insert(handle, Freed { began, frame, showed: hosted.clone() });
-            FREED_COUNT.fetch_add(1, Relaxed);
-            add(FREED_BEGUN, 1);
+            std::collections::btree_map::Entry::Occupied(_) => add(FREED_RENEWED, 1),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                if let Some(hosted) = &showed {
+                    slot.insert(Freed {
+                        #[cfg(feature = "diagnostics")]
+                        began,
+                        #[cfg(feature = "diagnostics")]
+                        frame,
+                        showed: hosted.clone(),
+                    });
+                    FREED_COUNT.fetch_add(1, Relaxed);
+                    add(FREED_BEGUN, 1);
+                }
+            }
         }
         showed.is_some()
     });
@@ -2424,9 +2439,9 @@ pub(crate) fn slot_returning(handle: u64) {
 /// the title's pool ([`slot_returning`]).
 struct Freed {
     /// Submissions started and the frame at the free.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     began: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     frame: u64,
     /// The texture the slot shows, kept alive while it does.
     #[allow(dead_code)]
@@ -2687,6 +2702,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        #[cfg(feature = "diagnostics")]
                         frame: crate::frame::current(),
                     });
                 }
@@ -2735,7 +2751,6 @@ unsafe impl Send for ObjectUpload {}
 
 /// What last filled the host copies of the textures at an address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 enum Fill {
     /// A host copy was made, filled from what the memory holds (what the
     /// texture's last event left there).
@@ -2750,7 +2765,6 @@ enum Fill {
 /// The texture memory at an address, by its window-B address: what its last
 /// event read.
 #[derive(Default)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 struct Filled {
     fill: Fill,
     /// Whether an event of the title's (an Unmap after a write, a video
@@ -2900,12 +2914,12 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     // events said of the bytes there says nothing of this one's (seen in a run:
     // streamed textures created where another object had been filled by an
     // event were taken as filled at their making).
-    if kind != crate::resource::Creation::PlacedView {
-        if let Some((memory, _)) = crate::resource::texture_memory(resource) {
-            with_objects(|o| {
-                o.filled.remove(&(memory as u64));
-            });
-        }
+    if kind != crate::resource::Creation::PlacedView
+        && let Some((memory, _)) = crate::resource::texture_memory(resource)
+    {
+        with_objects(|o| {
+            o.filled.remove(&(memory as u64));
+        });
     }
     #[cfg(feature = "diagnostics")]
     {
