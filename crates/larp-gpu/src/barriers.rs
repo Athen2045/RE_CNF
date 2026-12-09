@@ -982,6 +982,19 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Between two runs of copies on one copy-queue list (`crate::host`
+/// `Host::copy_send`): what the copies before wrote is written before any
+/// copy after writes (copies of one list are otherwise unordered).
+const COPY_AFTER_COPY: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+};
+
+/// [`COPY_AFTER_COPY`] into `list7`, a copy-queue list.
+pub(crate) fn copies_ordered(list7: &ID3D12GraphicsCommandList7) {
+    record(list7, &[COPY_AFTER_COPY], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

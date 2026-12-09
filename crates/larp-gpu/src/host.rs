@@ -201,11 +201,32 @@ static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
-/// call of its own) and its fence signals.
-static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
+/// call of its own), its fence signals, the [`Host::copy_send`] calls and
+/// their runs ([`copy_runs`]).
+static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 4];
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
+const COPY_SEND_COUNT: usize = 2 * COPY_CLASSES + 2;
+const COPY_RUN_COUNT: usize = 2 * COPY_CLASSES + 3;
+
+/// Whether each [`Host::copy_send`] is one copy-queue list, its runs apart
+/// by a copy-to-copy barrier (`crate::barriers::copies_ordered`), instead of
+/// a list and an `ExecuteCommandLists` call per run (`LARP_COPY_ONE_LIST`,
+/// on unless `0` or `off`). Run 13 had ~4,100 fed-heap copies a frame in ~8
+/// sends, ~460 of them over bytes an earlier copy of their send wrote: a
+/// run each.
+fn copy_one_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_COPY_ONE_LIST").ok().as_deref());
+        tracing::info!(
+            on,
+            "copy queue: one list a send, its runs apart by a copy barrier (LARP_COPY_ONE_LIST)"
+        );
+        on
+    })
+}
 
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
@@ -259,11 +280,11 @@ impl Spans {
             from = a;
             to = to.max(b);
         }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
+        // Those it reaches go into it (no list made: this runs for every
+        // copy of a send, thousands a frame).
+        while let Some((&a, &b)) = self.0.range(from..=to).next() {
+            self.0.remove(&a);
+            to = to.max(b);
         }
         self.0.insert(from, to);
     }
@@ -306,7 +327,8 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
-    let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * COPY_CLASSES + 4] =
+        std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
@@ -315,10 +337,10 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    tracing::debug!(
+    let line = format!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} sends in {:.1} runs, {:.1} lists, \
+         {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -327,11 +349,20 @@ pub(crate) fn copy_line(frames: f64) {
         t.1,
         w.0,
         w.1,
+        n(c[COPY_SEND_COUNT]),
+        n(c[COPY_RUN_COUNT]),
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
     );
+    // With the card's times (`LARP_CARD_TIMES`) it is part of the submit
+    // path's account, at INFO.
+    if crate::cardzones::times() {
+        tracing::info!("{line} (LARP_CARD_TIMES)");
+    } else {
+        tracing::debug!("{line}");
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -6181,7 +6212,14 @@ impl Host {
             return;
         }
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        let runs = copy_runs(&places);
+        COPY_COUNTS[COPY_SEND_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPY_COUNTS[COPY_RUN_COUNT].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        if copy_one_list() {
+            self.copy_send_one(number, copies, &runs);
+            return;
+        }
+        for run in runs {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6208,6 +6246,53 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// [`Host::copy_send`] as one list (`LARP_COPY_ONE_LIST`): the runs in
+    /// order, a copy-to-copy barrier before each but the first, so a byte
+    /// two runs write is written by the later run last, as with a list per
+    /// run; then one `ExecuteCommandLists` call.
+    fn copy_send_one(&self, number: u64, copies: &[CopyUp], runs: &[Vec<usize>]) {
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for the copy queue"));
+        };
+        // SAFETY: the list's last submission finished; live buffers (the
+        // caller keeps them until this one has).
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                let list7 = if runs.len() > 1 {
+                    Some(list.cast::<ID3D12GraphicsCommandList7>()?)
+                } else {
+                    None
+                };
+                for (r, run) in runs.iter().enumerate() {
+                    if r > 0
+                        && let Some(list7) = &list7
+                    {
+                        crate::barriers::copies_ordered(list7);
+                    }
+                    for copy in run.iter().map(|&i| &copies[i]) {
+                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    }
+                }
+                list.Close()?;
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!(
+                "copies could not be sent on the copy queue ({e})"
+            ));
+        }
+        keep_copy(number, (lease, list));
+        // (Counted as a list per run counts them, per copy sent.)
+        for copy in runs.iter().flatten().map(|&i| &copies[i]) {
+            COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
+            COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -13472,5 +13557,28 @@ mod skip_tests {
         assert!(!switch_on(Some("0")));
         assert!(!switch_on(Some("0 ")));
         assert!(!switch_on(Some("Off")));
+    }
+
+    /// `Spans::add` merges what a range reaches, and the runs keep their
+    /// rule: a copy over bytes of its run begins the next run.
+    #[test]
+    fn spans_merge_and_runs_split_at_overlaps() {
+        use super::{Spans, copy_runs};
+        let mut s = Spans::default();
+        s.add(10, 20);
+        s.add(30, 40);
+        s.add(50, 60);
+        s.add(15, 55);
+        let all = |s: &Spans| s.0.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>();
+        assert_eq!(all(&s), vec![(10, 60)]);
+        s.add(60, 70);
+        assert_eq!(all(&s), vec![(10, 70)]);
+        assert!(s.covers(12, 70) && !s.covers(5, 12) && s.meets(69, 80) && !s.meets(70, 80));
+        // Apart, apart, over the first (a new run), apart again.
+        let copies = [(1, 0, 16), (1, 32, 16), (1, 8, 4), (1, 64, 16)];
+        assert_eq!(copy_runs(&copies), vec![vec![0, 1], vec![2, 3]]);
+        // A copy all of whose bytes a later one writes is left out.
+        let copies = [(1, 0, 8), (1, 0, 16)];
+        assert_eq!(copy_runs(&copies), vec![vec![1]]);
     }
 }
