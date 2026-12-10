@@ -297,29 +297,258 @@ impl Spans {
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
+///
+/// The answer is that of [`copy_runs_tests`]' `copy_runs_ref` (the rule as
+/// written above, a map of ranges per buffer and a pass over every copy
+/// twice), found faster: the copies sorted by buffer and offset fall into
+/// groups whose ranges overlap one another, and a copy alone in its group
+/// can neither be written over by a later one nor begin a run; only the
+/// copies of groups of several go through the ranges. Run 14 had ~5,400
+/// fed-heap copies a frame in ~14 sends; the old form took 3.0-4.1 ms a
+/// frame on the submitting thread by larp-amd's measure. Ported from
+/// iceboerg00/larp-amd e562f16 (2026-12-06, from gamingwithhomie/larp
+/// v1.1.5 #306; GPL-3.0-or-later), with its test against the old form.
 fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
-    let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    let mut kept = vec![false; copies.len()];
-    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
-        let later = later.entry(to).or_default();
-        if !later.covers(at, at + len) {
-            kept[i] = true;
-            later.add(at, at + len);
+    let n = copies.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![vec![0]];
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<RunsScratch> = std::cell::RefCell::default();
+    }
+    SCRATCH.with(|cell| {
+        let RunsScratch {
+            items,
+            state,
+            group,
+            run_map,
+            generation,
+        } = &mut *cell.borrow_mut();
+        items.clear();
+        let mut any_empty = false;
+        for (i, &(to, at, len)) in copies.iter().enumerate() {
+            any_empty |= len == 0;
+            items.push((to, at, at.saturating_add(len), i as u32));
+        }
+        // By buffer and start: the copies whose ranges overlap stand together.
+        items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        // Per copy: 0 written over by later copies (left out), 1 kept and
+        // alone in its group, 2 kept in a group of several.
+        state.clear();
+        state.resize(n, 1);
+        let mut any_grouped = false;
+        let mut kept = n;
+        let mut start = 0;
+        while start < n {
+            let to = items[start].0;
+            let mut reach = items[start].2;
+            let mut end = start + 1;
+            // (An empty copy meets one that ends where it stands: the old
+            // form's ranges join at a touch.)
+            while end < n
+                && items[end].0 == to
+                && (items[end].1 < reach || (any_empty && items[end].1 <= reach))
+            {
+                reach = reach.max(items[end].2);
+                end += 1;
+            }
+            match end - start {
+                1 => {}
+                2 if !any_empty => {
+                    let (mut a, mut b) = (items[start], items[start + 1]);
+                    if a.3 > b.3 {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    // `a` was taken first: left out if `b` holds all its bytes.
+                    if b.1 <= a.1 && b.2 >= a.2 {
+                        state[a.3 as usize] = 0;
+                        kept -= 1;
+                    } else {
+                        state[a.3 as usize] = 2;
+                        state[b.3 as usize] = 2;
+                        any_grouped = true;
+                    }
+                }
+                _ => {
+                    // Latest first, as the old form's first pass.
+                    let members = &mut items[start..end];
+                    members.sort_unstable_by_key(|m| std::cmp::Reverse(m.3));
+                    group.0.clear();
+                    let (mut survivors, mut last) = (0, 0);
+                    for &(_, at, end_at, i) in members.iter() {
+                        if group.covers(at, end_at) {
+                            state[i as usize] = 0;
+                            kept -= 1;
+                        } else {
+                            group.add(at, end_at);
+                            survivors += 1;
+                            last = i as usize;
+                        }
+                    }
+                    if survivors >= 2 {
+                        for &(_, _, _, i) in members.iter() {
+                            if state[i as usize] != 0 {
+                                state[i as usize] = 2;
+                            }
+                        }
+                        any_grouped = true;
+                    } else if survivors == 1 {
+                        state[last] = 1;
+                    }
+                }
+            }
+            start = end;
+        }
+        if kept == 0 {
+            return Vec::new();
+        }
+        if !any_grouped {
+            return vec![(0..n).filter(|&i| state[i] != 0).collect()];
+        }
+        // In order: a grouped copy over a byte of its run begins the next
+        // run. Each buffer's ranges are tagged with the run they are of, so
+        // a new run clears none of them.
+        let next_generation = |generation: &mut u32, run_map: &mut FastMap<usize, (u32, Spans)>| {
+            *generation = generation.wrapping_add(1);
+            if *generation == 0 {
+                run_map.clear();
+                *generation = 1;
+            }
+            *generation
+        };
+        let mut current = next_generation(generation, run_map);
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for (i, &(to, at, len)) in copies.iter().enumerate() {
+            match state[i] {
+                0 => continue,
+                1 => {}
+                _ => {
+                    let end_at = at + len;
+                    let meets = run_map
+                        .get(&to)
+                        .is_some_and(|(g, spans)| *g == current && spans.meets(at, end_at));
+                    if runs.is_empty() || meets {
+                        if !runs.is_empty() {
+                            current = next_generation(generation, run_map);
+                        }
+                        runs.push(Vec::new());
+                    }
+                    let (g, spans) = run_map.entry(to).or_default();
+                    if *g != current {
+                        spans.0.clear();
+                        *g = current;
+                    }
+                    spans.add(at, end_at);
+                }
+            }
+            if runs.is_empty() {
+                runs.push(Vec::new());
+            }
+            if let Some(run) = runs.last_mut() {
+                run.push(i);
+            }
+        }
+        if run_map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, (u32, Spans))>())
+            > KEEP_BYTES
+        {
+            run_map.clear();
+            run_map.shrink_to_fit();
+        }
+        runs
+    })
+}
+
+/// [`copy_runs`]' lists, kept by the submitting thread from one send to
+/// the next.
+#[derive(Default)]
+struct RunsScratch {
+    /// Per copy: the buffer, its range, its index.
+    items: Vec<(usize, u64, u64, u32)>,
+    state: Vec<u8>,
+    /// The ranges of the group being looked at.
+    group: Spans,
+    /// Per buffer: the run its ranges are of, and the ranges.
+    run_map: FastMap<usize, (u32, Spans)>,
+    generation: u32,
+}
+
+#[cfg(test)]
+mod copy_runs_tests {
+    use super::{Spans, copy_runs};
+
+    /// The rule as [`copy_runs`] states it, done the plain way (the form
+    /// before larp-amd e562f16).
+    fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+        let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
+        let mut kept = vec![false; copies.len()];
+        for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+            let later = later.entry(to).or_default();
+            if !later.covers(at, at + len) {
+                kept[i] = true;
+                later.add(at, at + len);
+            }
+        }
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
+        for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
+            if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
+                runs.push(Vec::new());
+                run.clear();
+            }
+            run.entry(to).or_default().add(at, at + len);
+            if let Some(last) = runs.last_mut() {
+                last.push(i);
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn copy_runs_matches_the_plain_form() {
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let fixed: Vec<Vec<(usize, u64, u64)>> = vec![
+            vec![],
+            vec![(1, 0, 16)],
+            vec![(1, 0, 20), (1, 0, 10), (1, 10, 10)],
+            vec![(1, 5, 10), (1, 0, 10), (1, 10, 10)],
+            vec![(1, 0, 10), (1, 10, 10), (1, 5, 10)],
+            vec![(1, 5, 0), (1, 0, 5), (1, 5, 10)],
+            vec![(1, 0, 5), (1, 5, 0), (1, 5, 10)],
+            vec![(1, 0, 10), (2, 0, 10), (1, 0, 10), (3, 0, 10)],
+        ];
+        for case in &fixed {
+            assert_eq!(copy_runs(case), copy_runs_ref(case), "{case:?}");
+        }
+        // Twice through the same thread's lists: what one call leaves must
+        // not change the next.
+        for _ in 0..2 {
+            for _ in 0..2000 {
+                let n = (next() % 40) as usize;
+                let buffers = 1 + (next() % 5) as usize;
+                let room = 1 + next() % 64;
+                let case: Vec<(usize, u64, u64)> = (0..n)
+                    .map(|_| {
+                        let to = 1 + next() as usize % buffers;
+                        let at = next() % room;
+                        let len = if next() % 20 == 0 { 0 } else { 1 + next() % 16 };
+                        (to, at, len)
+                    })
+                    .collect();
+                assert_eq!(copy_runs(&case), copy_runs_ref(&case), "{case:?}");
+            }
         }
     }
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-        if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
-            runs.push(Vec::new());
-            run.clear();
-        }
-        run.entry(to).or_default().add(at, at + len);
-        if let Some(last) = runs.last_mut() {
-            last.push(i);
-        }
-    }
-    runs
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -4385,8 +4614,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -4481,10 +4710,13 @@ fn plan_card_order(runs: &[&HostList]) {
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
     // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: std::collections::HashMap<usize, Vec<(usize, usize, usize)>> = std::collections::HashMap::new();
+    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for t in items.iter().filter(|t| t.kind == 4) {
         if let Some(c) = &t.shadow {
-            gpu_writes.entry(Arc::as_ptr(c) as usize).or_default().push((t.list, t.from, t.to));
+            gpu_writes
+                .entry(Arc::as_ptr(c) as usize)
+                .or_default()
+                .push((t.list, t.from, t.to));
         }
     }
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
@@ -4509,7 +4741,8 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    // `PLANNED`'s map, emptied above: its room is used again (larp-amd e562f16).
+    let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -11127,7 +11360,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
