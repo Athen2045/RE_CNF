@@ -1729,6 +1729,8 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Before anything else has a static sampler (larpcity/larp 3a4c0c7).
+        crate::pipeline::samplers::prime(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
         #[cfg(feature = "aftermath")]
@@ -1774,6 +1776,14 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // NVIDIA's graphics stages read user data at rows the driver cannot
+        // know (`larp_shader::emit::USER_ZERO`): before any translation.
+        larp_shader::emit::set_host_nvidia(
+            adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| d.VendorId == 0x10de),
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

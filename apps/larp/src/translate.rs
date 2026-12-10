@@ -1,5 +1,9 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
+//!
+//! `LARP_HOST_MAX_WAVE=32` translates as for a host with waves of at most
+//! 32 lanes; `LARP_HOST_NVIDIA=1` as for an NVIDIA host (user-data rows add
+//! the host's zero, `larp_shader::emit::USER_ZERO`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -182,6 +186,11 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
+    // `LARP_HOST_NVIDIA=1`: translate as for an NVIDIA host, whose graphics
+    // stages add the host's zero to their user-data rows (`USER_ZERO`).
+    larp_shader::emit::set_host_nvidia(
+        std::env::var("LARP_HOST_NVIDIA").is_ok_and(|v| v.trim() == "1"),
+    );
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

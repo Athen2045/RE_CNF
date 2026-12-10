@@ -129,6 +129,10 @@ pub use shader::{
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
+// The host's zero in user-data rows on NVIDIA (larpcity/larp 038c34e).
+pub use lower::{host_nvidia, set_host_nvidia};
+pub use shader::USER_ZERO;
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
