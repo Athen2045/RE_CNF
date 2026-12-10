@@ -746,7 +746,8 @@ pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
 /// planes over (`larp_gpu` planes stretches each over the window). With an
 /// output other than 4K it is on at 4K, as the back-buffer budget sized for
 /// that output expects (`apps/larp` hooks' `backbuffer_budget`); at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
+/// off, as the budget sized for 4K expects (Series X's stock; Series S's
+/// is patched to it) (a flag the title saved from a run at
 /// another size would otherwise stay on). The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
