@@ -10553,6 +10553,34 @@ impl HostList {
         }
     }
 
+    /// [`HostList::defer_refresh`] for many ranges under one lock: `each`
+    /// is handed a function that asks one copy's range, cut at the copy's
+    /// end as [`crate::shadow::Shadow::refresh`] cuts it. For the heap view
+    /// pass (`crate::draw`), which asks some 6,400 copies a frame: one lock
+    /// and no Arc held by the caller per copy. `each` must ask nothing else
+    /// of the list (the lock is held): a copy whose card buffer is the
+    /// layer's ([`crate::shadow::Shadow::only_held`]) goes through
+    /// `refresh` after it.
+    pub(crate) fn defer_refreshes(
+        &self,
+        each: impl FnOnce(&mut dyn FnMut(&std::sync::Arc<crate::shadow::Shadow>, u64, u64, Ask)),
+    ) {
+        let mut deferred = self.deferred();
+        each(&mut |shadow, address, len, ask| {
+            let len = shadow.clamp(address, len) as usize;
+            let key = (
+                std::sync::Arc::as_ptr(shadow) as usize,
+                address as usize,
+                len,
+            );
+            if deferred.refreshed.insert(key) {
+                deferred
+                    .copies
+                    .push(Step::Refresh(shadow.clone(), address as usize, len, ask));
+            }
+        });
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
@@ -12580,6 +12608,19 @@ impl Meter {
             }
             crate::made::log(frames);
             crate::allocators::log(frames);
+            // The pass over the heap's buffer views for shaders that pick
+            // them by index runs once a frame on a recording thread: with
+            // `LARP_CARD_TIMES` its two lines are said at info, so a release
+            // build (logs capped at info, `larp_core::logging`) shows them.
+            macro_rules! heap_pass_line {
+                ($($line:tt)*) => {
+                    if crate::cardzones::times() {
+                        tracing::info!($($line)*)
+                    } else {
+                        tracing::debug!($($line)*)
+                    }
+                };
+            }
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -12596,7 +12637,7 @@ impl Meter {
                 };
                 #[cfg(not(feature = "diagnostics"))]
                 let sweep = "no sweep in this build";
-                tracing::debug!(
+                heap_pass_line!(
                     "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
                      view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
                      {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
@@ -12609,7 +12650,7 @@ impl Meter {
                     freed[1],
                 );
             }
-            tracing::debug!(
+            heap_pass_line!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",

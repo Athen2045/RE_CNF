@@ -1,7 +1,9 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
-//! line ([`report`]). Nothing otherwise.
+//! line ([`report`]). Nothing otherwise. The same switch says the
+//! descriptor tables' counts (`crate::tablefill`) and the heap view pass's
+//! lines (`crate::host`) at info.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp

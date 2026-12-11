@@ -1636,8 +1636,18 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        list.defer_refresh(
+            self,
+            address as usize,
+            self.clamp(address, len) as usize,
+            ask,
+        );
+    }
+
+    /// `len` bytes from `address`, cut at the copy's end: the range
+    /// [`Shadow::refresh`] asks of a list.
+    pub(crate) fn clamp(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
