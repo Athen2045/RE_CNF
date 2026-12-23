@@ -99,7 +99,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::descriptor::View;
+use crate::descriptor::{View, named_address as address};
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
@@ -114,11 +114,6 @@ const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
 const SHADER_READ: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
-
-/// The address a placed view's description names (words 10 and 11).
-fn address(desc: &[u32; 16]) -> u64 {
-    u64::from(desc[10]) | u64::from(desc[11]) << 32
-}
 
 /// Whether `view` is the registry's: a shader view of a texture placed in
 /// memory where no texture object lies, or of a mip handle

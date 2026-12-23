@@ -660,6 +660,21 @@ fn shape_number(shape: Shape) -> Option<u32> {
 #[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The two record words as one key: the generation above, `i` below.
+fn record_key(i: u32, generation: u32) -> u64 {
+    u64::from(generation) << 32 | u64::from(i)
+}
+
+/// The view the key of two record words names ([`record_key`], [`view_at`]).
+fn view_of_key(key: u64) -> Option<View> {
+    view_at(key as u32, (key >> 32) as u32)
+}
+
+/// The address a placed view's description names (words 10 and 11).
+pub(crate) fn named_address(desc: &[u32; 16]) -> u64 {
+    u64::from(desc[10]) | u64::from(desc[11]) << 32
+}
+
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
     [payload as u32, kind << KIND_SHIFT | (payload >> 32) as u32]
@@ -702,10 +717,7 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    (
-        (unordered, *resource, rest),
-        u64::from(desc[10]) | u64::from(desc[11]) << 32,
-    )
+    ((unordered, *resource, rest), named_address(desc))
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1523,7 +1535,7 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
-        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+        if crate::mips::is_handle(named_address(&desc)) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
@@ -1570,7 +1582,7 @@ fn event_record(handle: u64, view: View) {
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
-        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+        crate::texevents::slot_writing(handle, record_key(i, generation));
         write_words(handle, i, generation, Some(carried));
     });
     crate::texevents::slot_written(handle);

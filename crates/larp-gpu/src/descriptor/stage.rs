@@ -310,7 +310,7 @@ struct SetInner {
 /// Sets not yet ended, now (the slots they hold are counted from
 /// [`OPEN_SETS`] when asked, not at each view made); sets given back after
 /// they ended and slots they held, since the start.
-static SETS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SETS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SERIALS: AtomicU64 = AtomicU64::new(1);
 /// The sets not ended: what a change looks through ([`changed`]).
 static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
@@ -451,8 +451,8 @@ impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
         let SetInner { slots, resources, framed } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
+        SETS[1].fetch_add(1, Relaxed);
+        SETS[2].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
@@ -598,11 +598,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
+                e.clear(generation);
             }
         });
         count_n(N::Looked, looked);
@@ -612,11 +608,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
+                e.clear(generation);
             }
         });
         count_n(N::LookedPlaced, looked);
@@ -821,6 +813,19 @@ struct Entry {
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+
+impl Entry {
+    /// It answers no more for records of `generation`, if it did: counted
+    /// as moved ([`MOVED`]).
+    fn clear(&self, generation: u32) {
+        let key = self.key.load(Acquire);
+        if answers(key, generation) && self.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+            moved_now();
+            count(N::Cleared);
+        }
+    }
+}
+
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -1160,7 +1165,7 @@ struct Carried {
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
     let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
     let mut h = KeyHasher::default();
-    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
+    h.write_u64(super::record_key(r.i, r.generation));
     h.write_u64(u64::from(words[0]) | u64::from(words[1]) << 32);
     h.write_u64(u64::from(words[2]) | u64::from(words[3]) << 32);
     [words[0], words[1], words[2], words[3], (h.finish() >> 32) as u32 | 1]
@@ -1498,7 +1503,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if is_other(&view) {
         return Got::Other(view);
     }
-    let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
+    let kept = match make_kept(view, super::record_key(i, generation)) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
@@ -1551,7 +1556,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let Some(e) = PLACED_TABLE.made(i) else {
         return take_placed(r.i, r.generation, make);
     };
-    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+    let words = super::record_key(r.i, r.generation);
     let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
@@ -1629,7 +1634,7 @@ fn is_other(view: &View) -> bool {
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
-    let key = u64::from(generation) << 32 | u64::from(i);
+    let key = super::record_key(i, generation);
     let framed = with_mine(|m| {
         m.begin();
         let address = super::placed_address(i, generation)?;
@@ -1851,7 +1856,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
     let entry = |place: u64| {
         let r = Record { i, generation, carried: [0; 5] };
-        match named(u64::from(generation) << 32 | u64::from(i), place) {
+        match named(super::record_key(i, generation), place) {
             Some((entry, at)) => entry_words(&r, entry, at),
             None => [0; 5],
         }
@@ -2072,11 +2077,7 @@ impl Mine {
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+        e.clear(generation);
     }
 }
 
@@ -2111,12 +2112,12 @@ fn refused_kind(view: &View) -> usize {
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
         View::Placed(false, resource, desc) if resource[0] != BUFFER => {
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let address = super::named_address(desc);
             Some((address, address.saturating_add(1)))
         }
         View::Placed(_, resource, desc) if resource[0] == BUFFER => {
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let address = super::named_address(desc);
             Some((address, address.saturating_add(len.max(1))))
         }
         View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -2529,7 +2530,7 @@ pub(crate) fn line(frames: f64) {
         per(N::LetGo.into()),
         per(N::LetGoPlaced.into()),
     );
-    let [alive, _, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
+    let [alive, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
     let held: usize = {
         let open: Vec<Arc<FrameSet>> =
             OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
