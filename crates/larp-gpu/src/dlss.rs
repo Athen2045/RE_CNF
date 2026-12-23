@@ -272,7 +272,23 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    render_size_at(width, height, f64::from(f32::from_bits(taken() as u32)))
+}
+
+/// The most pixels rendered at the output's own size (native): the largest the title is known
+/// to render with on a Series S (4K at quality). Its write-combined heap has no room for the
+/// targets of a native 4K.
+const NATIVE_PIXELS: i64 = 2560 * 1440;
+
+/// [`render_size`] at `scale`. At 1 (native: anti-aliasing alone) the output's own size, off the
+/// grid as well: 1080 lines are none of its multiples, and 1072 would be an upscale. Past
+/// [`NATIVE_PIXELS`], quality's.
+fn render_size_at(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let native = scale >= 1.0;
+    if native && i64::from(width) * i64::from(height) <= NATIVE_PIXELS {
+        return (width, height);
+    }
+    let scale = if native { 2.0 / 3.0 } else { scale };
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -313,8 +329,13 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// preset for all modes.
 const PRESET_M: u32 = 13;
 const PRESET_L: u32 = 12;
+/// `.._K`, DLSS 4's transformer model: native's (larp-more-better 0.8.1 found M to over-sharpen
+/// there, and it costs the card less).
+const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_PerfQuality_Value_UltraPerformance`.
 const ULTRA_PERFORMANCE: i32 = 3;
+/// `NVSDK_NGX_PerfQuality_Value_DLAA`.
+const DLAA: i32 = 5;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -628,10 +649,11 @@ fn parse_preset(v: &str) -> Option<u32> {
 }
 
 /// The preset hinted for a perf-quality value ([`perf_quality`]): the one
-/// asked, else L for Ultra Performance and M for the rest ([`PRESET_M`]).
+/// asked, else L for Ultra Performance, K for native and M for the rest ([`PRESET_M`]).
 fn preset_for(asked: Option<u32>, quality: i32) -> u32 {
     asked.unwrap_or(match quality {
         ULTRA_PERFORMANCE => PRESET_L,
+        DLAA => PRESET_K,
         _ => PRESET_M,
     })
 }
@@ -1198,13 +1220,17 @@ fn once_failed(what: &str, result: u32) {
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
 /// ratio.
-fn perf_quality(ratio: f32) -> i32 {
-    match ratio {
-        r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
-        r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+fn perf_quality(render: [u32; 2], output: [u32; 2]) -> i32 {
+    if render == output {
+        return DLAA;
+    }
+    // (DLAA is for one size alone: between 1072 and 1080 lines it leaves a black band, as
+    // larp-more-better 0.8.1 found.)
+    match render[0] as f32 / output[0].max(1) as f32 {
+        r if r >= 0.65 => 2, // MaxQuality (0.667)
+        r if r >= 0.57 => 1, // Balanced (0.58)
+        r if r >= 0.49 => 0, // MaxPerf (0.5)
+        _ => 3,              // UltraPerformance (0.333)
     }
 }
 
@@ -1227,7 +1253,7 @@ fn make_feature(
         return Err(result);
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1725,11 +1751,12 @@ mod tests {
 
     #[test]
     fn presets_by_mode() {
-        assert_eq!(preset_for(None, perf_quality(0.5)), PRESET_M);
-        assert_eq!(preset_for(None, perf_quality(0.667)), PRESET_M);
-        assert_eq!(preset_for(None, perf_quality(1.0)), PRESET_M);
-        assert_eq!(preset_for(None, perf_quality(0.333)), PRESET_L);
-        assert_eq!(preset_for(Some(11), perf_quality(0.333)), 11);
+        let at = |width, height| perf_quality([width, height], [1920, 1080]);
+        assert_eq!(preset_for(None, at(960, 544)), PRESET_M);
+        assert_eq!(preset_for(None, at(1280, 720)), PRESET_M);
+        assert_eq!(preset_for(None, at(1920, 1080)), PRESET_K);
+        assert_eq!(preset_for(None, at(640, 368)), PRESET_L);
+        assert_eq!(preset_for(Some(11), at(640, 368)), 11);
         assert_eq!(preset_name(PRESET_L), "L");
         assert_eq!(preset_name(PRESET_M), "M");
     }
@@ -1738,11 +1765,26 @@ mod tests {
     fn modes_on_the_grid() {
         // The settings' scales at a 3840 output, to the title's 16-pixel grid.
         let at = |scale: f64| {
-            let lines = (3840.0 * scale / 16.0 + 0.5).floor();
-            perf_quality((lines * 16.0 / 3840.0) as f32)
+            let (w, h) = render_size_at(3840, 2160, scale);
+            perf_quality([w as u32, h as u32], [3840, 2160])
         };
-        let modes = [at(0.667), at(0.58), at(0.5), at(0.333), at(1.0)];
-        assert_eq!(modes, [2, 1, 0, ULTRA_PERFORMANCE, 5]);
+        let modes = [at(0.667), at(0.58), at(0.5), at(0.333)];
+        assert_eq!(modes, [2, 1, 0, ULTRA_PERFORMANCE]);
+    }
+
+    #[test]
+    fn native_is_the_output_up_to_what_the_heap_holds() {
+        assert_eq!(render_size_at(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(render_size_at(1920, 1200, 1.0), (1920, 1200));
+        assert_eq!(render_size_at(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(
+            render_size_at(3840, 2160, 1.0),
+            (2560, 1440),
+            "quality past it"
+        );
+        assert_eq!(render_size_at(1920, 1080, 2.0 / 3.0), (1280, 720));
+        // Close to one size is still an upscale.
+        assert_eq!(perf_quality([1920, 1072], [1920, 1080]), 2);
     }
 
     #[test]

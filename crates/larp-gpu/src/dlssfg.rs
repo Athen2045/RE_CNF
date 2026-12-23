@@ -962,7 +962,7 @@ impl Presenting {
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                    panel = crate::overlay::record(list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
@@ -1630,6 +1630,14 @@ fn streamline_frame(
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
+        // The picture without the bars beside it.
+        let place = crate::planes::fitted(window, size);
+        let picture = crate::streamline::Extent {
+            left: place[0],
+            top: place[1],
+            width: place[2],
+            height: place[3],
+        };
         tagged = crate::streamline::tag(
             frame,
             list,
@@ -1646,8 +1654,9 @@ fn streamline_frame(
             hudless.as_ref().map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
-                extent: extent(window[0], window[1]),
+                extent: picture,
             }),
+            (place != [0, 0, window[0], window[1]]).then_some(picture),
         );
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone())));

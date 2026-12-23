@@ -88,6 +88,15 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // SAFETY: just mapped from these bytes, and no title code has run.
+    unsafe {
+        crate::zeroloops::replace(
+            &prepared.file_name(),
+            &loaded.info,
+            &prepared.bytes,
+            loaded.base(),
+        );
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

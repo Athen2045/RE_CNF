@@ -192,6 +192,42 @@ fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
     [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
 }
 
+/// A window message while the settings menu (F10) is open: the mouse is the
+/// menu's (`crate::settings::mouse`), its cursor shown, whether or not mouse
+/// and keyboard play is on.
+pub(super) fn settings_menu(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<isize> {
+    use crate::settings::{Mouse, mouse};
+    if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT {
+        // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+        unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        return Some(1);
+    }
+    let at = || {
+        let (w, h) = client(hwnd)?;
+        let [left, top, width, height] =
+            larp_gpu::shown_area([w as u32, h as u32]).map(|v| v as f32);
+        let x = f32::from((lparam & 0xffff) as u16 as i16);
+        let y = f32::from(((lparam >> 16) & 0xffff) as u16 as i16);
+        Some([(x - left) / width.max(1.0), (y - top) / height.max(1.0)])
+    };
+    let what = match message {
+        wm::WM_MOUSEMOVE => at().map(Mouse::Move),
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => at().map(Mouse::Click),
+        wm::WM_RBUTTONDOWN => Some(Mouse::Back),
+        wm::WM_MOUSEWHEEL => Some(Mouse::Wheel(i32::from((wparam >> 16) as u16 as i16))),
+        _ => None,
+    };
+    if let Some(what) = what {
+        mouse(what);
+    }
+    None
+}
+
 /// A window message while the mouse is the menus' (`mode` not `None`):
 /// the cursor's position, clicks, drags and the wheel. Returns whether it
 /// was taken (the bindings do not see it).
@@ -203,7 +239,12 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
-    let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
+    // In the picture, which may have bars beside it.
+    let norm = size.map_or_else(cursor_norm, |s| {
+        let [left, top, width, height] =
+            larp_gpu::shown_area([s.0 as u32, s.1 as u32]).map(|v| v as i32);
+        norm_at(at.0 - left, at.1 - top, (width.max(1), height.max(1)))
+    });
     let place = |norm: [f32; 2]| {
         let moved = cursor_norm() != norm;
         CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);

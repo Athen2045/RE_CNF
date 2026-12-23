@@ -10,8 +10,11 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
+//! Here the window's back buffer is the screen. It has the size of the
+//! window's client area ([`back_size`]), so that the picture is scaled once,
+//! here, and nothing after it (the present, frame generation) works on more
+//! pixels than the screen shows. Every plane is drawn over all of it but for
+//! the bars that keep the plane's shape ([`fitted`]), in the order the title
 //! gives them, the first as it is and each later one blended over what is
 //! there by its alpha. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
@@ -20,6 +23,10 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
 //! gives the interface first (the layer reports no such mode).
+//!
+//! `LARP_STRETCH=1` stretches the picture over the whole window, without
+//! bars. `LARP_PRESENT_SIZE=title` gives the back buffer the size of the
+//! title's largest plane, whatever the window's.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -206,8 +213,113 @@ impl Pass {
     }
 }
 
+/// Where a picture of `picture`'s shape lies in `size`: its left, top, width
+/// and height in pixels, as large as fits and in the middle. All of `size`
+/// where the shapes are within one percent of each other.
+///
+/// After larp-more-better 0.8.1 `aspect_viewport_for` (GPL-3.0-or-later),
+/// which takes the window's shape for it instead of the target's.
+fn fit(size: [u32; 2], picture: [u32; 2]) -> [u32; 4] {
+    let all = [0, 0, size[0], size[1]];
+    if size.contains(&0) || picture.contains(&0) {
+        return all;
+    }
+    // Widths of the same height, compared in whole numbers.
+    let (target, wanted) = (
+        u64::from(size[0]) * u64::from(picture[1]),
+        u64::from(picture[0]) * u64::from(size[1]),
+    );
+    if target.abs_diff(wanted) * 100 < wanted {
+        return all;
+    }
+    let part =
+        |of: u32, n: u64, d: u64| ((u64::from(of) * n + d / 2) / d).clamp(1, u64::from(of)) as u32;
+    if target < wanted {
+        let height = part(size[1], target, wanted);
+        [0, (size[1] - height) / 2, size[0], height]
+    } else {
+        let width = part(size[0], wanted, target);
+        [(size[0] - width) / 2, 0, width, size[1]]
+    }
+}
+
+/// [`fit`], or all of `size` with `LARP_STRETCH=1`.
+pub(crate) fn fitted(size: [u32; 2], picture: [u32; 2]) -> [u32; 4] {
+    static STRETCH: OnceLock<bool> = OnceLock::new();
+    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+        return [0, 0, size[0], size[1]];
+    }
+    fit(size, picture)
+}
+
+/// The output size the title was given a display mode of its own for, not one
+/// of its list (`apps/larp` hooks' `native_output`); set before it runs.
+pub static NATIVE: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// The size of the picture shown last, for [`shown_area`].
+static PICTURE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// The part of a client area of `client` pixels the picture lies in: left,
+/// top, width, height. For the mouse, whose place in the picture the title
+/// is told.
+pub fn shown_area(client: [u32; 2]) -> [u32; 4] {
+    fitted(client, [0, 1].map(|i| PICTURE[i].load(Ordering::Relaxed)))
+}
+
+/// What sizes the back buffer: the window's client area once it has had one
+/// size for [`SETTLED`], so that a window being dragged larger does not have
+/// the buffers made again at every frame.
+struct Settling {
+    seen: [u32; 2],
+    since: std::time::Instant,
+    used: Option<[u32; 2]>,
+}
+
+const SETTLED: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl Settling {
+    /// The size to use now that the client area is `client` (`None` where it
+    /// has none: minimised).
+    fn next(&mut self, client: Option<[u32; 2]>, now: std::time::Instant) -> Option<[u32; 2]> {
+        let Some(client) = client else {
+            return self.used;
+        };
+        if client != self.seen {
+            (self.seen, self.since) = (client, now);
+        }
+        if self.used.is_none() || now.duration_since(self.since) >= SETTLED {
+            self.used = Some(self.seen);
+        }
+        self.used
+    }
+}
+
+/// The size the window's back buffers are to have for a picture whose
+/// largest plane is `title`: the client area's, else `title`.
+pub(crate) fn back_size(title: [u32; 2]) -> [u32; 2] {
+    PICTURE[0].store(title[0], Ordering::Relaxed);
+    PICTURE[1].store(title[1], Ordering::Relaxed);
+    static BY_TITLE: OnceLock<bool> = OnceLock::new();
+    if *BY_TITLE
+        .get_or_init(|| std::env::var("LARP_PRESENT_SIZE").is_ok_and(|v| v.trim() == "title"))
+    {
+        return title;
+    }
+    static STATE: Mutex<Option<Settling>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state.get_or_insert(Settling {
+        seen: [0, 0],
+        since: now,
+        used: None,
+    });
+    // Too small for a picture (and for frame generation): as minimised.
+    let client = crate::host::shown_client().filter(|c| c[0] >= 128 && c[1] >= 128);
+    state.next(client, now).unwrap_or(title)
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
-/// over all of `back`: `back` a render target of `size` and `format`,
+/// over `back` ([`fitted`]; the first plane blackens the bars): `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
@@ -245,12 +357,17 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
+        let of = plane.GetDesc();
+        let place = fitted(size, [of.Width as u32, of.Height]);
+        if !blend && place != [0, 0, size[0], size[1]] {
+            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+        }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
+            TopLeftX: place[0] as f32,
+            TopLeftY: place[1] as f32,
+            Width: place[2] as f32,
+            Height: place[3] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
@@ -259,4 +376,40 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_its_shape_in_the_window() {
+        // The title's 16:9 on a 16:10 screen: pixel for pixel at 1080p.
+        assert_eq!(fit([1920, 1200], [1920, 1080]), [0, 60, 1920, 1080]);
+        assert_eq!(fit([1920, 1200], [3840, 2160]), [0, 60, 1920, 1080]);
+        assert_eq!(fit([3440, 1440], [3840, 2160]), [440, 0, 2560, 1440]);
+        assert_eq!(fit([2560, 1440], [1920, 1080]), [0, 0, 2560, 1440]);
+        // Within a percent: no bars of a few pixels.
+        assert_eq!(fit([1920, 1088], [1920, 1080]), [0, 0, 1920, 1088]);
+        assert_eq!(fit([0, 1200], [1920, 1080]), [0, 0, 0, 1200]);
+        assert_eq!(fit([1920, 1200], [0, 0]), [0, 0, 1920, 1200]);
+    }
+
+    #[test]
+    fn the_back_buffers_follow_a_window_that_has_come_to_rest() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut s = Settling {
+            seen: [0, 0],
+            since: start,
+            used: None,
+        };
+        assert_eq!(s.next(None, at(0)), None);
+        assert_eq!(s.next(Some([1920, 1107]), at(1)), Some([1920, 1107]));
+        assert_eq!(s.next(Some([1920, 1150]), at(300)), Some([1920, 1107]));
+        assert_eq!(s.next(Some([1920, 1200]), at(500)), Some([1920, 1107]));
+        assert_eq!(s.next(Some([1920, 1200]), at(749)), Some([1920, 1107]));
+        assert_eq!(s.next(Some([1920, 1200]), at(750)), Some([1920, 1200]));
+        assert_eq!(s.next(None, at(9000)), Some([1920, 1200]));
+    }
 }

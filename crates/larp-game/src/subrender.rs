@@ -152,6 +152,25 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The queue of phases to record in parallel, and where a recording thread
+/// (`frame_subrender_worker_main`) takes from it and records what it took
+/// (`apps/larp` `phaseorder.rs`). From larp-more-better 0.8.1; the calls and
+/// the ring's addressing checked in the build's code.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// 128 task pointers, a 0 at the end of each batch; the place last read
+    /// (the next is one behind it) and how many are queued (dwords).
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
+    /// `lock(mutex)`, and the worker's call of it before it takes a task.
+    pub lock: usize,
+    pub lock_call: CallSite,
+    /// `record(task, context, async context)`, and the worker's call of it.
+    pub record: usize,
+    pub record_call: CallSite,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -170,6 +189,7 @@ pub struct Subrender {
     /// `frame_run_render_phases(list)`: its first call makes the recording
     /// threads.
     pub run_phases: usize,
+    pub queue: PhaseQueue,
     /// `mov [count], 5`: the immediate is the instruction's last four bytes.
     pub count: Site,
     /// In `frame_subrender_worker_main`, `mov byte [rax + flag], 1` with the
@@ -236,6 +256,21 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     replay: REPLAY,
     dirty_words: DIRTY_TABLE,
     run_phases: 0x43C_38A0,
+    queue: PhaseQueue {
+        ring: 0x9C3_BA30,
+        read: 0x9C3_BE4C,
+        count: 0x9C3_BE50,
+        lock: 0x4E9_B640,
+        lock_call: CallSite {
+            rva: 0x43C_42AC,
+            bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00],
+        },
+        record: 0x43C_4370,
+        record_call: CallSite {
+            rva: 0x43C_430F,
+            bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00],
+        },
+    },
     count: Site { rva: 0x43C_38DC, old: &[0xC7, 0x05, 0x7A, 0x9D, 0x87, 0x05, 0x05, 0x00, 0x00, 0x00] },
     index_store: Site { rva: 0x43C_41DB, old: &[0xC6, 0x80, 0x10, 0x11, 0x00, 0x00, 0x01] },
     tag_index: Site { rva: 0x3_7A5D, old: &[0x44, 0x0F, 0xB6, 0x90, 0x94, 0x12, 0x00, 0x00] },

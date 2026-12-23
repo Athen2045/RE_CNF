@@ -242,10 +242,61 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 // nearest of its listed modes).
 fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     let sites = c.backbuffer_budget;
+    let native = c.native_output;
     if let Some((w, h)) = larp_hle::settings::output_size() {
+        native_output(&native, base, w, h);
         patch_backbuffer_budget(&sites, base, w, h);
     }
-    larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
+    larp_hle::settings::on_output(move |w, h| {
+        native_output(&native, base, w, h);
+        patch_backbuffer_budget(&sites, base, w, h);
+    });
+}
+
+/// Gives the title a display mode of `w` x `h` in place of its 3840x2160 one
+/// where that is a size it has none for (1920x1200): it takes the mode of
+/// the output's size from a fixed list, and the nearest where the list has
+/// none. Once a run, before its device is made.
+///
+/// From larp-more-better 0.8.1 `ultrawide_output` (GPL-3.0-or-later); the
+/// settings its code cave writes are `larp_hle::settings` `ui_layout`'s.
+fn native_output(n: &larp_game::hooks::NativeOutput, base: usize, w: u32, h: u32) {
+    if (w, h) != (1920, 1200)
+        || larp_hle::modules::d3d12x::NATIVE_OUTPUT
+            .set((w, h))
+            .is_err()
+    {
+        return;
+    }
+    let mode = base + n.mode.0;
+    // SAFETY: the table is for this exact image, mapped at `base`; a read.
+    let stock = unsafe { (mode as *const [u8; 16]).read_unaligned() };
+    if blake3::hash(&stock).to_hex().as_str() != n.mode.1 {
+        tracing::warn!(
+            "hook: display mode at title+{:#x} is not the known one: no {w}x{h} mode",
+            n.mode.0
+        );
+        return;
+    }
+    let mut new = stock;
+    new[..4].copy_from_slice(&w.to_le_bytes());
+    new[4..8].copy_from_slice(&h.to_le_bytes());
+    // SAFETY: as above; both compare the stock bytes before the write, and
+    // the device's creation, which reads them, has not run yet.
+    let made = unsafe {
+        larp_loader::patch(
+            base + n.scale.0,
+            &n.scale.1.to_le_bytes(),
+            &1.0f32.to_le_bytes(),
+        )
+        .and_then(|()| larp_loader::patch(mode, &stock, &new))
+    };
+    match made {
+        Ok(()) => println!(
+            "resolution     a display mode of {w}x{h} in place of the title's 3840x2160 (experimental)"
+        ),
+        Err(e) => tracing::warn!("hook: no {w}x{h} display mode: {e}"),
+    }
 }
 
 /// The budget for a `w` x `h` output, or `None` for no size.

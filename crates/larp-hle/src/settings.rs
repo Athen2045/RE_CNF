@@ -32,7 +32,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{
+    BACK, CONFIRM, DOWN, LEFT, Mouse, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input, mouse,
+    next_fps_size,
+};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -205,6 +208,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the option's own values, by its text; 1 is full.
+        Target::FpsCounter => match text.trim() {
+            "" | "0" => Some(0.0),
+            "1" => Some(2.0),
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value),
+        },
+        // (no variable)
+        Target::Vibration | Target::FpsCorner => return None,
         // The levels down, 0 to 2, or one of the option's own values.
         Target::TextureDetail => match text.trim() {
             "0" => Some(0.0),
@@ -240,6 +255,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::Vibration => crate::modules::gameinput::feel::ask_strength(value.unwrap_or(1.0)),
+        Target::FpsCounter => {
+            use larp_gpu::overlay::perf::{Size, set_size};
+            set_size(Size::of(value.unwrap_or(0.0) as u32));
+        }
+        Target::FpsCorner => larp_gpu::overlay::set_corner(value.unwrap_or(0.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -254,7 +275,11 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Field { .. }
+        | Target::OutputSize { .. }
+        | Target::Vibration
+        | Target::FpsCounter
+        | Target::FpsCorner => String::new(),
     }
 }
 
@@ -633,7 +658,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::Vibration
+            | Target::FpsCounter
+            | Target::FpsCorner => None,
         }
     }
 }
@@ -659,7 +687,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::Vibration
+            | Target::FpsCounter
+            | Target::FpsCorner => {}
         }
     }
 }

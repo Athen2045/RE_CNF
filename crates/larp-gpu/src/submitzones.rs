@@ -15,6 +15,9 @@
 //! With `LARP_CARD_TIMES` the same places and stages are also timed on the
 //! processor's clock without a profiler, and the 5 s report
 //! (`crate::cardzones::report`) says each one's ms a frame ([`report`]).
+//! `LARP_SUBMIT_TIMES=1` does this alone, without the card's timestamps,
+//! which cost frame time of their own; off by default. Both say how much
+//! the stages had to do too ([`did`]): copies, uploads, slots.
 //! A stage's time stops while a place entered inside it runs, so the times
 //! add up to the thread's time on the submit path; the waits and host calls
 //! ([`within`]) are counted inside the stage or place they happen in, and
@@ -57,7 +60,12 @@ pub(crate) enum Place {
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots,
     PiecesSend,
+    /// The mip handles' uploads and card copies (`Host::mips_send`).
+    MipsSend,
+    /// The texture events' uploads (`Host::texture_send`).
     TextureSend,
+    /// The view slots made again after them, and those let go.
+    TextureSlots,
     /// Buffer objects the lists used under an open write lock
     /// (`crate::bufobj::lock_event`, `crate::shadow::object_written`).
     ObjectUses,
@@ -127,6 +135,32 @@ thread_local! {
 /// many stretches, microseconds, the longest stretch.
 static PLACE_TIMES: [[AtomicU64; 3]; PLACES] = [const { [const { AtomicU64::new(0) }; 3] }; PLACES];
 static KIND_TIMES: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
+/// What was done in each place (timed only): how many things, bytes.
+static DONE: [[AtomicU64; 2]; PLACES] = [const { [const { AtomicU64::new(0) }; 2] }; PLACES];
+
+/// Whether the places are timed: with the card's times, or alone
+/// (`LARP_SUBMIT_TIMES` set and not 0).
+fn times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::cardzones::times()
+            || std::env::var("LARP_SUBMIT_TIMES")
+                .is_ok_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
+/// The place this thread is in did `things` (copies, uploads, slots) of
+/// `bytes` in all. (`of` is asked only when it is timed.)
+pub(crate) fn did(of: impl FnOnce() -> (usize, u64)) {
+    if !times() {
+        return;
+    }
+    if let Some((place, _)) = TIMED.get() {
+        let (things, bytes) = of();
+        DONE[place as usize][0].fetch_add(things as u64, Relaxed);
+        DONE[place as usize][1].fetch_add(bytes, Relaxed);
+    }
+}
 
 fn add(sum: &[AtomicU64; 3], since: Instant) {
     let us = since.elapsed().as_micros() as u64;
@@ -158,7 +192,9 @@ fn name(place: Place) -> &'static str {
         Place::Flush => "submit: flushes",
         Place::Snapshots => "submit: snapshots",
         Place::PiecesSend => "submit: pieces_send",
+        Place::MipsSend => "submit: mips_send",
         Place::TextureSend => "submit: texture_send",
+        Place::TextureSlots => "submit: texture slots",
         Place::ObjectUses => "submit: object_uses",
         Place::SmallSend => "submit: small_send",
         Place::HeapfeedSend => "submit: heapfeed_send",
@@ -179,11 +215,27 @@ fn name(place: Place) -> &'static str {
     }
 }
 
-/// The 5 s report's line (`LARP_CARD_TIMES`): each place's and stage's ms
+/// Frames presented since the last line said without the card's times.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// A frame was presented.
+pub(crate) fn frame() {
+    FRAMES.fetch_add(1, Relaxed);
+}
+
+/// [`report`] with `LARP_SUBMIT_TIMES` alone; with the card's times it is
+/// part of their report, over the frames they count.
+pub(crate) fn report_alone() {
+    if !crate::cardzones::times() {
+        report(FRAMES.swap(0, Relaxed) as f64);
+    }
+}
+
+/// The 5 s report's line (`LARP_CARD_TIMES`, `LARP_SUBMIT_TIMES`): each place's and stage's ms
 /// a frame on the processor's clock, heaviest first, then the waits and
 /// host calls inside them; and starts the next period.
 pub(crate) fn report(frames: f64) {
-    if !crate::cardzones::times() || frames <= 0.0 {
+    if !times() || frames <= 0.0 {
         return;
     }
     let taken = |sum: &[AtomicU64; 3]| {
@@ -209,7 +261,17 @@ pub(crate) fn report(frames: f64) {
     let all: u64 = places.iter().map(|(_, sum)| sum[1]).sum();
     let lines: Vec<String> = places
         .iter()
-        .map(|&(place, sum)| format!("{} {}", name(place), said(sum)))
+        .map(|&(place, sum)| {
+            let [things, bytes] = DONE[place as usize]
+                .each_ref()
+                .map(|n| n.swap(0, Relaxed) as f64 / frames);
+            let done = if things > 0.0 {
+                format!(" [{things:.0} things, {:.2} MB]", bytes / 1e6)
+            } else {
+                String::new()
+            };
+            format!("{} {}{done}", name(place), said(sum))
+        })
         .collect();
     let kinds = [
         "waiting for landings or the card",
@@ -220,8 +282,8 @@ pub(crate) fn report(frames: f64) {
         .map(|i| format!("{} {}", kinds[i], said(taken(&KIND_TIMES[i]))))
         .collect();
     tracing::info!(
-        "the submit path on the processor's clock (LARP_CARD_TIMES), per frame over {frames:.0} frames: {:.2} ms in all; \
-         by place and stage, a stage without the places inside it, as ms a frame (stretches a frame, the longest in ms): \
+        "the submit path on the processor's clock, per frame over {frames:.0} frames: {:.2} ms in all; \
+         by place and stage, a stage without the places inside it, as ms a frame (stretches a frame, the longest in ms) [what it did a frame]: \
          {}; inside those: {}",
         all as f64 / 1e3 / frames,
         lines.join("; "),
@@ -242,7 +304,9 @@ const PLACE_NAMES: [Place; PLACES] = [
     Place::Flush,
     Place::Snapshots,
     Place::PiecesSend,
+    Place::MipsSend,
     Place::TextureSend,
+    Place::TextureSlots,
     Place::ObjectUses,
     Place::SmallSend,
     Place::HeapfeedSend,
@@ -279,7 +343,9 @@ fn of(place: Place) -> Zone {
         Place::Flush => at!("submit: flushes"),
         Place::Snapshots => at!("submit: snapshots"),
         Place::PiecesSend => at!("submit: pieces_send"),
+        Place::MipsSend => at!("submit: mips_send"),
         Place::TextureSend => at!("submit: texture_send"),
+        Place::TextureSlots => at!("submit: texture slots"),
         Place::ObjectUses => at!("submit: object_uses"),
         Place::SmallSend => at!("submit: small_send"),
         Place::HeapfeedSend => at!("submit: heapfeed_send"),
@@ -311,7 +377,7 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
-    let timed = crate::cardzones::times().then(|| switch(Some(place)));
+    let timed = times().then(|| switch(Some(place)));
     if !larp_tracy::ON {
         return Opened {
             zone: None,
@@ -330,7 +396,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    let timed = crate::cardzones::times().then(|| switch(Some(Place::Lock)));
+    let timed = times().then(|| switch(Some(Place::Lock)));
     if !larp_tracy::ON {
         return Opened {
             zone: None,
@@ -375,7 +441,7 @@ impl Drop for Opened {
 pub(crate) fn to(place: Place) {
     // (Only inside a timed place: a stage outside one is not this thread's
     // submit path.)
-    if crate::cardzones::times() && TIMED.get().is_some() {
+    if times() && TIMED.get().is_some() {
         switch(Some(place));
     }
     if !larp_tracy::ON {
@@ -404,7 +470,7 @@ impl Drop for Within {
 /// A wait or host call, until the guard goes.
 pub(crate) fn within(kind: Kind) -> Within {
     use larp_tracy::location as at;
-    let timed = crate::cardzones::times().then(|| (kind, Instant::now()));
+    let timed = times().then(|| (kind, Instant::now()));
     if !larp_tracy::connected() {
         return Within {
             _zone: Zone::off(),

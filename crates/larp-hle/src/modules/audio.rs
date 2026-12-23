@@ -324,9 +324,19 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+//
+// The overlap buffer (word 8) is how one voice's consecutive contexts go on
+// from each other: the title copies it from one to the next. A context with
+// one keeps what its decoder carries when its input runs out, instead of
+// flushing it into the output, and a context enabled with one written so
+// goes on from it: from a cold state the sound dips for a few milliseconds
+// at every such seam. The title sizes the buffer for the hardware's own
+// state, which ours need not fit, so the carry stays with us and the buffer
+// holds a small marker that names it ([`CARRY_MARK_BYTES`]); it reaches the
+// next context whether the title passes the buffer on or copies its bytes.
+// (From larp-more-better 0.8.1, `modules/audio.rs`, GPL-3.0-or-later.)
+// shortcut: a voice that ends on a context with an overlap buffer loses its
+// last half frame (5 ms at 48 kHz), which a next context would have added to.
 //
 // Locks. The title sends its commands from its time-critical mixer thread,
 // and on the console none of them waits for the decoder, which is
@@ -358,6 +368,77 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
+
+/// The marker in an overlap buffer: a tag, the channel count, three bytes
+/// unused, then the key of the carry we keep for it.
+const CARRY_TAG: [u8; 4] = *b"LXO1";
+const CARRY_MARK_BYTES: usize = 16;
+/// Carries kept at most; past this the oldest go (a voice that never went on
+/// from its buffer).
+const CARRIES_KEPT: usize = 1024;
+
+/// The carries named by markers, by key; keys only grow, so the first is the
+/// oldest.
+struct Carries {
+    next: u64,
+    kept: BTreeMap<u64, xma::Carry>,
+}
+
+static CARRIES: Mutex<Carries> = Mutex::new(Carries {
+    next: 1,
+    kept: BTreeMap::new(),
+});
+
+/// The key a marker names, if `bytes` hold one for `channels`.
+fn carry_mark(bytes: &[u8], channels: usize) -> Option<u64> {
+    (bytes[..4] == CARRY_TAG && usize::from(bytes[4]) == channels)
+        .then(|| u64::from_le_bytes(std::array::from_fn(|i| bytes[8 + i])))
+}
+
+/// Keeps what `decoder` carries under the overlap buffer at `address`;
+/// whether it was kept (there is a buffer, in the heap, with room).
+fn save_carry(address: u32, channels: usize, decoder: &xma::Decoder) -> bool {
+    if address == 0 {
+        return false;
+    }
+    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
+        return false;
+    };
+    let mut carries = lock(&CARRIES);
+    // A marker already there names a carry nobody went on from: replaced.
+    if let Some(old) = carry_mark(out, channels) {
+        carries.kept.remove(&old);
+    }
+    let key = carries.next;
+    carries.next += 1;
+    carries.kept.insert(key, decoder.carry());
+    while carries.kept.len() > CARRIES_KEPT {
+        carries.kept.pop_first();
+    }
+    out[..4].copy_from_slice(&CARRY_TAG);
+    out[4] = channels as u8;
+    out[5..8].fill(0);
+    out[8..16].copy_from_slice(&key.to_le_bytes());
+    true
+}
+
+/// A decoder that goes on from the carry the overlap buffer at `address`
+/// names, if a context of the same channels kept one there. The marker is
+/// cleared and the carry dropped: a buffer is gone on from once.
+fn resume_carry(address: u32, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    if address == 0 {
+        return None;
+    }
+    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
+    let carry = {
+        let mut carries = lock(&CARRIES);
+        let key = carry_mark(bytes, channels)?;
+        bytes[..4].fill(0);
+        carries.kept.remove(&key)?
+    };
+    let mut decoder = xma::Decoder::new(channels, rate);
+    decoder.resume(&carry).then_some(decoder)
+}
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -499,6 +580,15 @@ impl Context {
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
+
+    fn rate(self) -> u32 {
+        [24_000, 32_000, 44_100, 48_000][self.field(1, 27, 2) as usize]
+    }
+
+    /// [`resume_carry`] for this context's overlap buffer.
+    fn resume(self) -> Option<xma::Decoder> {
+        resume_carry(self.get(8), self.channels(), self.rate())
+    }
 }
 
 impl Xma {
@@ -520,7 +610,8 @@ impl Xma {
             "XMA voice: enabled"
         );
         *voice = Some(Voice {
-            decoder: None,
+            // Going on from the context before it, if that one kept its carry.
+            decoder: context.resume(),
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -740,16 +831,29 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
-    if voice.ended {
-        return false;
-    }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     let valid = context.field(0, 20, 2);
+    if voice.ended {
+        if valid == 0 {
+            return false;
+        }
+        // The title gave a context that had run dry more input: it goes on,
+        // from what it carried if no other context has.
+        if voice.decoder.is_none() {
+            voice.decoder = context.resume();
+        }
+        voice.ended = false;
+        voice.trace.ended_ms = None;
+        context.set_field(2, 26, 6, 0);
+    }
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
+            // Out of input: what is carried goes to the overlap buffer, or
+            // without one out as the tail; then nothing.
+            if let Some(mut decoder) = voice.decoder.take()
+                && !save_carry(context.get(8), channels, &decoder)
+            {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
@@ -781,10 +885,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -1138,5 +1241,41 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_voice_goes_on_through_the_overlap_buffer_once() {
+        let buffer = || {
+            let (mut at, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut at, &mut apu, 0x100, 0x80, 0), S_OK);
+            // SAFETY: the 0x100 bytes just allocated.
+            unsafe { at.cast::<u8>().write_bytes(0x55, 0x100) };
+            (at, apu)
+        };
+        let ((a, a_apu), (b, b_apu)) = (buffer(), buffer());
+        let decoder = xma::Decoder::new(1, 48_000);
+        assert!(resume_carry(a_apu, 1, 48_000).is_none(), "nothing kept");
+        assert!(!save_carry(0, 1, &decoder), "no buffer");
+        assert!(save_carry(a_apu, 1, &decoder));
+        // SAFETY: as above; the title copies the buffer to the next context's.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(a.cast::<u8>(), 0x100);
+            assert!(bytes[CARRY_MARK_BYTES..].iter().all(|&x| x == 0x55));
+            std::ptr::copy_nonoverlapping(a.cast::<u8>(), b.cast::<u8>(), 0x100);
+        }
+        assert!(resume_carry(b_apu, 2, 48_000).is_none(), "other channels");
+        assert!(resume_carry(b_apu, 1, 48_000).is_some(), "from the copy");
+        assert!(resume_carry(b_apu, 1, 48_000).is_none(), "once");
+        assert!(
+            resume_carry(a_apu, 1, 48_000).is_none(),
+            "taken by the copy"
+        );
+        ApuFree(a);
+        ApuFree(b);
     }
 }

@@ -83,6 +83,15 @@
 //! with no lock; what it made is queued under the handles' lock, with the
 //! completion that may follow.
 //!
+//! **Who makes the texture.** Not the drain: it runs inside a submission,
+//! which others wait for, and a texture's place in a heap takes some tenths of
+//! a millisecond to find and make. In the longest frames of a fast drive the
+//! drain made textures for 48 to 85 ms (runs 40 and 41, 2026-12-23). So the
+//! storage worker that lands a buffer makes its change's texture before the
+//! upload into it is queued ([`landed`]), and a change with nothing to read
+//! has its made by a thread of its own ([`make_ahead`]). A drain that comes
+//! first makes it all the same, or waits for the one being made.
+//!
 //! **Release.** The record goes, and the entry with it
 //! (`crate::texevents::handle_released`): the slots showing its texture keep
 //! it until their lists have finished (`crate::texevents::linger`), and the
@@ -233,7 +242,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -733,6 +742,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // (Not under the lock: its pages are the system's to give.)
+    let memory = Memory::zeroed(len as usize);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -784,7 +795,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1084,9 +1094,30 @@ pub fn landed(into: Destination, ok: bool) {
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change {
+            id,
+            shape,
+            hosted,
+            new,
+            cpu,
+            image,
+            origin,
+        } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // Here, with no lock held, so that no submission makes it (module
+            // comment). One the host has no memory for gets no copy.
+            hosted.texture(crate::texevents::Maker::Thread);
+            let d = detile(
+                &shape,
+                &hosted,
+                new,
+                b.offset,
+                bytes,
+                cpu,
+                image.as_ref(),
+                DETILED_BYTES,
+                kept_check(),
+            );
             (id, d, shape, new, origin)
         }
     };
@@ -1527,9 +1558,37 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
+    if hosted.made().is_none() && !hosted.unmade() {
+        make_ahead(&hosted);
+    }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+}
+
+/// Has `hosted`'s texture made by a thread of its own, started at the first
+/// call, ahead of the drain that needs it (module comment, "Who makes the
+/// texture"). Never waits; without the thread the drain makes it.
+fn make_ahead(hosted: &Arc<Hosted>) {
+    use std::sync::mpsc::{Sender, channel};
+    static THREAD: OnceLock<Option<Sender<Arc<Hosted>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = channel::<Arc<Hosted>>();
+        let named = std::thread::Builder::new().name("larp-textures".into());
+        let work = move || {
+            for hosted in receive {
+                // (Let go by everyone else meanwhile: of no use.)
+                if Arc::strong_count(&hosted) > 1 {
+                    hosted.texture(crate::texevents::Maker::Thread);
+                }
+            }
+        };
+        named.spawn(work).ok().map(|_| send)
+    });
+    if let Some(thread) = thread {
+        // (Fails only once the thread is gone: the drain's turn.)
+        let _ = thread.send(hosted.clone());
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;

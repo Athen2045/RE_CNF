@@ -411,6 +411,7 @@ pub fn tick_begin() {
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
+        crate::longframes::SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
     TICK.store(frame, Relaxed);

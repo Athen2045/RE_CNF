@@ -263,7 +263,7 @@ fn thread_times(handle: usize) -> (u64, u64) {
 
 /// The process's processor time so far (user, kernel; us) and its page
 /// faults (soft and hard together).
-fn process_now() -> (u64, u64, u64) {
+pub(crate) fn process_now() -> (u64, u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,

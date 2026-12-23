@@ -19,7 +19,13 @@
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
-//! The feed's lock protects what the feed holds; upload memory is made with
+//! The feed's lock protects what the feed holds. The bytes themselves are
+//! copied with it let go ([`Take`]): a copy's place among those queued is
+//! taken under the lock and its bytes are read after, so a later copy still
+//! holds every byte an earlier one was announced for, and a submission waits
+//! until the bytes of the copies it takes are in ([`COPYING`]). (That the
+//! copying need not be under the lock is from larp-more-better 0.8.1,
+//! `heapfeed.rs`, GPL-3.0-or-later; written anew here.) Upload memory is made with
 //! no lock held, since every submission takes the lock, and the range it
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
@@ -51,7 +57,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -203,9 +209,9 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement queues its copy under
+/// it and reads the bytes after, so each copy holds at least what was
+/// announced before it was queued, whatever threads announce.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -215,6 +221,8 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Which of [`COPYING`] counts the copies queued now.
+    batch: usize,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,6 +243,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    batch: 0,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -261,6 +270,54 @@ pub fn transient_pool(range: (usize, usize)) {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Announcements whose bytes are still being copied, by the batch
+/// ([`Feed::batch`]) their copies were queued in. Raised under the feed's
+/// lock with the copy queued, lowered with no lock once the bytes are in.
+/// [`send`] takes a batch, lets the next begin and waits for the taken one to
+/// come to nothing. Submissions are made one at a time, so a batch's count is
+/// nothing again before the batch after the next uses it.
+static COPYING: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// An announcement counted in [`COPYING`] until it is dropped.
+struct Copying(usize);
+
+impl Copying {
+    /// Under the feed's lock.
+    fn begin(feed: &Feed) -> Copying {
+        COPYING[feed.batch].fetch_add(1, Ordering::Relaxed);
+        Copying(feed.batch)
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        // (A locked instruction: write-combined bytes are out before it.)
+        COPYING[self.0].fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Waits until the bytes of batch `batch` are in: a few copies at most, begun
+/// already, so most often nothing.
+fn copied(batch: usize) {
+    let mut turns = 0u32;
+    while COPYING[batch].load(Ordering::Acquire) != 0 {
+        turns += 1;
+        match turns {
+            ..64 => std::hint::spin_loop(),
+            64..512 => std::thread::yield_now(),
+            // A copying thread was put aside, perhaps for this one.
+            _ => std::thread::sleep(std::time::Duration::from_micros(100)),
+        }
+    }
+}
+
+/// Title bytes to be copied into a queued copy's upload memory ([`take`]).
+struct Take {
+    from: usize,
+    to: *mut u8,
+    len: usize,
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -310,8 +367,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, a piece cut for
+    // this copy alone.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -319,15 +376,28 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
+    /// The copy of title bytes `[from, to)` of the heap queued, and in
+    /// `takes` the bytes its caller copies into its upload memory next, after
+    /// this section of the feed's lock ([`Copying`]). `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        takes: &mut Vec<Take>,
+    ) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece {
+            buffer,
+            offset,
+            data,
+            arena,
+        } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -341,8 +411,18 @@ impl Feed {
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        takes.push(Take {
+            from,
+            to: data,
+            len: to - from,
+        });
+        self.queued.push(Queued {
+            buffer,
+            offset,
+            arena,
+            at: (from - start) as u64,
+            len,
+        });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -378,7 +458,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let mut takes = Vec::new();
+        if let Err(want) = feed.queue(start, start, end, &mut made, &mut takes) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -395,6 +476,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                     return false;
                 }
             }
+        }
+        // (Under the lock: no announcement and no submission before it.)
+        for t in takes {
+            take(t.from, t.to, t.len);
         }
         #[cfg(feature = "diagnostics")]
         if check_on() {
@@ -478,9 +563,9 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. Each range's copy is queued under the
+/// lock and its bytes are taken right after, before this returns, so a later
+/// copy of the same bytes holds what this one was announced for or later.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -497,6 +582,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // (Room before the lock.)
+    let mut takes: Vec<Take> = Vec::with_capacity(4);
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -514,7 +601,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, &mut takes) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -541,8 +628,13 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let copying = (!takes.is_empty()).then(|| Copying::begin(&feed));
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        for t in takes.drain(..) {
+            take(t.from, t.to, t.len);
+        }
+        drop(copying);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1607,19 +1699,22 @@ pub(crate) fn queued() -> bool {
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, batch, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
+        let batch = feed.batch;
+        feed.batch ^= 1;
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (queued, batch, heap.shadow.buffer.clone())
     };
     if queued.is_empty() {
         return;
     }
+    copied(batch);
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1641,5 +1736,34 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A submission goes on only once every copy of its batch is in, whatever
+    /// the next batch does.
+    #[test]
+    fn a_batch_is_waited_for_until_its_bytes_are_in() {
+        static IN: AtomicU32 = AtomicU32::new(0);
+        let next = {
+            COPYING[1].fetch_add(1, Ordering::Relaxed);
+            Copying(1)
+        };
+        for k in 1..=4 {
+            COPYING[0].fetch_add(1, Ordering::Relaxed);
+            let copying = Copying(0);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5 * k));
+                IN.fetch_add(1, Ordering::Relaxed);
+                drop(copying);
+            });
+        }
+        copied(0);
+        assert_eq!(IN.load(Ordering::Relaxed), 4);
+        drop(next);
+        copied(1);
     }
 }

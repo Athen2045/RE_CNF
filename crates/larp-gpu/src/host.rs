@@ -663,13 +663,22 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
+}
+
+/// The host's physical RAM in bytes.
+pub(crate) fn physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullTotalPhys)
+}
+
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some(m)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -6454,6 +6463,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        crate::submitzones::did(|| (copies.len(), copies.iter().map(|c| c.len).sum()));
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
         let runs = copy_runs(&places);
         COPY_COUNTS[COPY_SEND_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -6624,11 +6634,16 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        use crate::submitzones::{Place, to};
+        to(Place::MipsSend);
         self.mips_send(number);
+        to(Place::TextureSend);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        to(Place::TextureSlots);
         let due = crate::texevents::due();
+        crate::submitzones::did(|| (due.len(), 0));
         if !due.is_empty() {
             let began = std::time::Instant::now();
             for handle in due {
@@ -6659,6 +6674,7 @@ impl Host {
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
+        let uploads = drained.uploads.len();
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
@@ -6743,6 +6759,9 @@ impl Host {
                 retire(buffer);
             }
         }
+        crate::submitzones::did(|| (uploads, 0));
+        crate::submitzones::to(crate::submitzones::Place::TextureSlots);
+        crate::submitzones::did(|| (drained.mirrors.len(), 0));
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -12314,6 +12333,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    long: crate::longframes::Longframes,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -12331,6 +12351,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            long: crate::longframes::Longframes::new(),
             caption: None,
             plots: Plots::new(),
         }
@@ -12373,7 +12394,10 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            let [preparing, waiting] = [0, 1].map(|i| SUBMISSION_US[i].load(Ordering::Relaxed));
+            self.long.frame(us, [preparing, waiting]);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -12387,6 +12411,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::submitzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -12410,6 +12435,7 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
+        self.long.taken();
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -12492,7 +12518,8 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(card_clock_line(frames, ms));
+        crate::usage::start();
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -12557,6 +12584,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            self.long.line();
             crate::descriptor::views_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
@@ -12650,10 +12678,14 @@ impl Meter {
                     freed[1],
                 );
             }
+            let [ahead, ahead_us] = [0, 1]
+                .map(|i| crate::draw::ahead::LOOKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             heap_pass_line!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
+                 buffer views looked at, {picked_copies:.0} host copies refreshed; {ahead:.0} looked at ahead of the \
+                 frame in {ahead_ms:.1} ms (LARP_HEAP_AHEAD); texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+                ahead_ms = ahead_us / 1000.0,
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
@@ -12678,6 +12710,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::submitzones::report_alone();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -12737,8 +12770,8 @@ impl Meter {
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
-    /// order (`crate::planes`); the window's picture has the size of the
-    /// largest of them. The title has handed them to the display, which
+    /// order (`crate::planes`); the window's picture has the size of its
+    /// client area (`crate::planes::back_size`). The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
@@ -12776,6 +12809,9 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // The window's own size, not the largest plane's: the title's 4K
+        // interface over a 1080p picture is no reason to present in 4K.
+        let [width, height] = crate::planes::back_size([width, height]);
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
         let whole = own == (width, height);
@@ -12911,10 +12947,17 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record(list, &back, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() {
+                None
+            } else {
+                crate::capture::probe(&self.device, list, texture)
+            };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
@@ -12946,8 +12989,10 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
+                let took = called.elapsed();
+                crate::longframes::PRESENT_US.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, took);
                 }
             }
             p.meter.frame(p.hwnd);
@@ -13068,44 +13113,37 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The DPI of the monitor the picture's window is on, and the height of the
-/// window's client area in that monitor's pixels: for the size of what the
-/// layer draws over the picture (`crate::overlay`). Asked as a thread that
-/// knows each monitor's DPI, whatever the process declared of itself (one
-/// that declared nothing is told 96 and a client area scaled to match).
-pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+/// The client area of the picture's window in its monitor's own pixels,
+/// whatever the process declared of itself; `None` before there is a window,
+/// and while it has none (minimised).
+pub(crate) fn shown_client() -> Option<[u32; 2]> {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
-    #[link(name = "shcore")]
-    unsafe extern "system" {
-        fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
-    /// `MDT_EFFECTIVE_DPI`.
-    const EFFECTIVE: u32 = 0;
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
     if hwnd.0.is_null() {
         return None;
     }
-    // SAFETY: plain queries of a window of this process; the thread's
-    // context is put back as it was.
-    unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let (mut x, mut y) = (0u32, 0u32);
-        let asked = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0, EFFECTIVE, &mut x, &mut y);
-        let mut client = RECT::default();
+    let mut client = RECT::default();
+    // SAFETY: a plain query of a window of this process; the thread's
+    // context (-4: each monitor's own DPI) is put back as it was.
+    let sized = unsafe {
+        let was = SetThreadDpiAwarenessContext(-4);
         let sized = GetClientRect(hwnd, &mut client);
         if was != 0 {
             SetThreadDpiAwarenessContext(was);
         }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
-    }
+        sized
+    };
+    (sized.is_ok() && client.right > client.left && client.bottom > client.top).then(|| {
+        [
+            (client.right - client.left) as u32,
+            (client.bottom - client.top) as u32,
+        ]
+    })
 }
 
 /// The result of a swap chain's Present: one other than plain success is

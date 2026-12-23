@@ -95,6 +95,8 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+mod memo;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -998,37 +1000,47 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
-        let m = map();
-        let at = BOTTOMS.load(Ordering::Relaxed);
-        if let Some((made_at, live)) = kept.as_ref()
-            && *made_at == at
-        {
-            return live.clone();
+    let m = map();
+    let at = BOTTOMS.load(Ordering::Relaxed);
+    if let Some((made_at, live)) = kept.as_ref()
+        && *made_at == at
+    {
+        return live.clone();
+    }
+    // One pass over the map, in the order of the title addresses. Most structures lie in the
+    // same few buffers: each is taken once, when it is first met (from larp-more-better 0.8.1's
+    // `live_lean`; every structure's was taken and most let go again).
+    let most = kept.as_ref().map_or(0, |k| k.1.offsets.len() + 64);
+    let (mut table, mut offsets) = (Vec::with_capacity(2 * most), Vec::with_capacity(most));
+    let (mut ranges, mut leases, mut spans) = (
+        Vec::with_capacity(most),
+        Vec::new(),
+        Vec::with_capacity(most),
+    );
+    let mut buffers: Vec<ID3D12Resource> = Vec::new();
+    let (mut met, mut last) = (std::collections::HashSet::new(), 0);
+    for (&name, s) in m.iter().flatten().filter(|(_, s)| !s.top) {
+        table.extend([name, s.gpu]);
+        offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+        ranges.extend(s.range.clone());
+        leases.extend(s.lease.clone());
+        spans.extend(s.span.clone());
+        let raw = s.resource.as_raw() as usize;
+        if raw != last && met.insert(raw) {
+            buffers.push(s.resource.clone());
         }
-        let live = m
-            .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone(), s.span.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (at, live)
-    };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
+        last = raw;
+    }
+    drop(m);
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        table,
+        offsets,
+        ranges: Arc::new(ranges),
+        holds: Arc::new(Holds {
+            buffers,
+            leases,
+            spans,
+        }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
@@ -1564,6 +1576,18 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
+    // A structure stands there in as many bytes: they were found to fit when it was built, and
+    // the title has not given them back since ([`freed`] ends the record). (From
+    // larp-more-better 0.8.1's `kept_place`: the arena is not asked, whose lock the title's
+    // other threads take, and no second span is taken.)
+    let standing = map()
+        .as_ref()
+        .and_then(|m| m.get(&dest))
+        .filter(|s| s.lease.is_none() && s.size == need)
+        .map(|s| (s.resource.clone(), s.span.clone()));
+    if standing.is_some() {
+        return standing;
+    }
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         Some((_, range, _)) if need > range => {
@@ -2405,6 +2429,25 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+impl Ready {
+    /// The host's prebuild sizes for `inputs`, whose geometries are `geometries` ([`memo`]).
+    fn sizes(
+        &self,
+        inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        memo::sizes(inputs, geometries, || {
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe {
+                self.device
+                    .GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info)
+            };
+            info
+        })
+    }
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -2421,10 +2464,19 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    let instances = if job.top && job.count > 0 {
+        stand_in
+    } else {
+        0
+    };
+    let inputs = host_inputs(
+        job.top,
+        job.flags & !0x20,
+        job.count,
+        &geometries,
+        instances,
+    );
+    job.info = ready.sizes(&inputs, &geometries);
 }
 
 thread_local! {
@@ -2478,11 +2530,11 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
+    // (one read of title memory, not one a field, here and in [`describe`])
+    let Some([kind, flags, count, layout, low, high]) = read::<[u32; 6]>(at) else {
         return Err(Refusal::Unreadable);
     };
+    let descs = u64::from(low) | u64::from(high) << 32;
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
@@ -2518,17 +2570,18 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    let words = read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?;
+    let r = |byte: usize| words[byte / 4];
+    let r64 = |byte: usize| u64::from(words[byte / 4]) | u64::from(words[byte / 4 + 1]) << 32;
+    if r(0) != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = r(4);
+    let transform = r64(8);
+    let (index_format, vertex_format) = (r(16), r(20));
+    let (indices, vertices) = (r(24), r(28));
+    let (ib, vb) = (r64(32), r64(40));
+    let stride_word = r64(48);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -2629,10 +2682,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, h.top.then_some(h.count), info))
+        Ok((
+            h.top,
+            h.top.then_some(h.count),
+            ready.sizes(&inputs, &geometries),
+        ))
     });
     match sized {
         Ok((top, top_count, info)) => {

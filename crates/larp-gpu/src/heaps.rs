@@ -32,7 +32,8 @@
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
+//! empty for the next buffers (three of upload memory, [`spares`]): made and
+//! let go every frame, they would
 //! otherwise make and release a heap at the boundary, also while the card's
 //! use is past the layer's target, where it stays on a small card. So
 //! memory the reserved buffers give back is the card's again, but for one
@@ -46,11 +47,19 @@
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//! One thread at a time makes a heap of a kind (`MAKING`): others short of
+//! room wait for it and look again.
+//!
+//! **Ahead of need.** With several upload spares ([`spares`]), a thread of its
+//! own makes the next heap as soon as the last empty one is cut from
+//! ([`ahead`]), so that a burst longer than the spares finds one made or on
+//! its way. (The idea is vodka 0.9.1's, `heaps.rs`, GPL-3.0-or-later.)
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -109,6 +118,27 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
+impl Pool {
+    /// Heaps with nothing in them (of a handful).
+    fn empties(&self) -> usize {
+        self.heaps.iter().flatten().filter(|h| h.empty()).count()
+    }
+
+    /// A heap just made is the pool's: its number.
+    fn install(&mut self, made: Heap) -> usize {
+        match self.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                self.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                self.heaps.push(Some(made));
+                self.heaps.len() - 1
+            }
+        }
+    }
+}
+
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -119,6 +149,32 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Held while a heap of the kind is made.
+static MAKING: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
+/// How many empty heaps of a kind stay for the next buffers.
+///
+/// Upload memory comes in bursts: levels the title streams in are written
+/// to it by several threads at once, and a burst takes up to four heaps. A
+/// heap takes 70-170 ms to make while the card is busy (the host waits for
+/// the card's paging), and the frame waits with it: run 39 (2026-12-23) made
+/// one in nine of its ten longest frames, burst after burst.
+fn spares(kind: usize) -> usize {
+    static MEMORY: OnceLock<u64> = OnceLock::new();
+    let memory = || *MEMORY.get_or_init(|| crate::host::physical_ram().unwrap_or(0));
+    if kind == Kind::Upload as usize {
+        upload_spares(memory())
+    } else {
+        1
+    }
+}
+
+/// Three (384 MB) on a PC with 24 GB of memory or more, else one.
+fn upload_spares(memory: u64) -> usize {
+    // (Windows says a little less than what is fitted.)
+    if memory >= 23 << 30 { 3 } else { 1 }
+}
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -135,11 +191,12 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Of takes short of room at once one makes a heap; the
+/// others wait for it and look again.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let mut making = None;
+    loop {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -160,12 +217,119 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            let piece = (h.heap.clone(), i, at);
+            let last = short(kind, pool);
+            drop(pools);
+            if last {
+                ahead(device);
+            }
+            return Some(piece);
         }
         if pool.refused {
             return None;
         }
+        drop(pools);
+        if making.is_some() {
+            break;
+        }
+        making = Some(
+            MAKING[kind as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
+    let Some(heap) = make(device, kind) else {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        return None;
+    };
+    let mut free = BTreeMap::new();
+    if HEAP > len {
+        free.insert(len, HEAP - len);
+    }
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let (number, last) = {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        (pool.install(made), short(kind, pool))
+    };
+    drop(making);
+    if last {
+        ahead(device);
+    }
+    Some((heap, number, 0))
+}
+
+/// Whether the next upload heap is to be made now: none is empty, on a PC
+/// that keeps several.
+fn short(kind: Kind, pool: &Pool) -> bool {
+    kind == Kind::Upload && !pool.refused && spares(kind as usize) > 1 && pool.empties() == 0
+}
+
+/// The device, for the thread that makes heaps ahead.
+struct Ask(ID3D12Device);
+// SAFETY: a D3D12 device is free-threaded.
+unsafe impl Send for Ask {}
+
+/// A heap was asked for ahead and is not made yet.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Has the next upload heap made by a thread of its own (module comment,
+/// "Ahead of need"). Never waits.
+fn ahead(device: &ID3D12Device) {
+    static MAKER: OnceLock<Option<SyncSender<Ask>>> = OnceLock::new();
+    if ASKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let maker = MAKER.get_or_init(|| {
+        let (tell, told) = sync_channel(1);
+        let thread = std::thread::Builder::new().name("larp-heaps".into());
+        thread.spawn(move || make_ahead(told)).ok().map(|_| tell)
+    });
+    // (No thread, or one that gave up: none is asked for again.)
+    if let Some(maker) = maker {
+        let _ = maker.try_send(Ask(device.clone()));
+    }
+}
+
+/// The thread behind [`ahead`]. It ends, and nothing is made ahead any more,
+/// once the host makes no heap.
+fn make_ahead(told: Receiver<Ask>) {
+    /// Left free on the PC, or nothing is made ahead.
+    const LEFT: u64 = 4 << 30;
+    let kind = Kind::Upload;
+    for Ask(device) in told {
+        if crate::host::available_physical_ram().is_none_or(|free| free < LEFT) {
+            // (Not asked for at every buffer meanwhile.)
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        } else {
+            let _making = MAKING[kind as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Looked at again: another may have been made or emptied.
+            if short(kind, &pools()[kind as usize]) {
+                let Some(heap) = make(&device, kind) else {
+                    return;
+                };
+                let made = Heap {
+                    heap,
+                    free: BTreeMap::from([(0, HEAP)]),
+                    free_bytes: HEAP,
+                };
+                pools()[kind as usize].install(made);
+            }
+        }
+        ASKED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The host's call that makes a heap of `kind`, with no lock of the pools held.
+#[track_caller]
+fn make(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -185,36 +349,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
+    let heap = made.ok().and(heap)?;
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
-    };
-    Some((heap, number, 0))
+    Some(heap)
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -224,7 +363,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
+/// leaves empty is released unless it is one of its kind's spares (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
@@ -244,8 +383,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && pool.empties() > spares(kind) {
             pool.heaps[heap].take()
         } else {
             None
@@ -458,4 +596,17 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_upload_heaps_stay_only_where_memory_is_plenty() {
+        assert_eq!(upload_spares(0), 1);
+        assert_eq!(upload_spares(16 << 30), 1);
+        assert_eq!(upload_spares((31 << 30) + (4 << 26)), 3);
+        assert_eq!(spares(Kind::Card as usize), 1);
+    }
 }

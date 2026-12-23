@@ -22,7 +22,10 @@
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! copy holds later bytes whichever threads make them. The fed heap reads
+//! them right after that section instead, and its submission waits for them
+//! (`crate::heapfeed`): a piece belongs to its copy from the cut until the
+//! submission that took it has finished.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -69,9 +72,9 @@ pub(crate) struct Staging {
     made: fn(bool, u64),
 }
 
-// SAFETY: the arenas' mappings are written only by the holder of the
-// `Staging` (each user keeps it behind its own lock); D3D12 objects are
-// free-threaded.
+// SAFETY: the arenas' mappings are written only through the pieces cut from
+// them, each by the one that cut it (each user keeps its `Staging` behind its
+// own lock); D3D12 objects are free-threaded.
 unsafe impl Send for Staging {}
 
 impl Staging {

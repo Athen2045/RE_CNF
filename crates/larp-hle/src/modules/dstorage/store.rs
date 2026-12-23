@@ -523,7 +523,7 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
 
 /// A stored result read back: the data record, the decoded bytes at its end.
 pub(crate) struct Stored {
-    record: Vec<u8>,
+    record: super::scratch::Scratch,
     start: usize,
 }
 
@@ -590,7 +590,7 @@ impl Wanted<'_> {
         thread_local! {
             static READER: std::cell::OnceCell<Option<std::fs::File>> = const { std::cell::OnceCell::new() };
         }
-        let mut record = vec![0u8; loc.record_len() as usize];
+        let mut record = super::scratch::Scratch::take(loc.record_len() as usize);
         let read = READER.with(|reader| {
             let file = reader.get_or_init(|| {
                 OpenOptions::new()

@@ -557,7 +557,10 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // (Looked at first: the exchange is a locked instruction, which waits for
+    // the commands just written, `crate::single_owner`.)
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
         return;
     }
     let frame = crate::frame::current();

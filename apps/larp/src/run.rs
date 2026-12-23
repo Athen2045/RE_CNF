@@ -129,10 +129,15 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // And in the frames that come late (LARP_LATE_FRAMES).
+    larp_loader::late_frames(&cfg.data_subdir("late")?, larp_hle::runtime::last_frame);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // Before the hooks in the functions whose code it compares.
+    crate::joinwake::install(&hash, image.base());
+    crate::padfeel::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());

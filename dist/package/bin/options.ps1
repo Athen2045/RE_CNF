@@ -8,8 +8,9 @@
 # The file is `key = value` lines; `;` or `#` starts a comment. A key left out has the value here.
 # It is read and written as UTF-8, so a folder's name keeps its characters.
 $OptionDefaults = [ordered]@{ game_dir = ''; frame_rate = '60'; resolution = 'default'; stream_budget = 'default'; licenses = 'none' }
-# The output sizes the game has a display mode for: what the program's LARP_RESOLUTION takes.
-$Resolutions = '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720'
+# The output sizes the program's LARP_RESOLUTION takes: those the game has a display mode for, and
+# 1920x1200, which the program gives it one for (experimental).
+$Resolutions = '3840x2160', '2560x1440', '1920x1200', '1920x1080', '1664x936', '1280x720'
 # The add-ons by name: the store id the game asks about, and what it is.
 $Addons = [ordered]@{
     ultimate = @{ id = '9PN4LLBR8RCH'; what = 'the Ultimate Edition Upgrade' }
