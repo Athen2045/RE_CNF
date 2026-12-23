@@ -192,6 +192,22 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// Bytes and alignment a texture of layout `t` takes. As the console: the
+/// layout's own alignment unless more is asked (4 KiB for 4 KiB modes,
+/// where PC says 64 KiB). The title keeps these sizes in its texture
+/// tables, and its streaming asserts when they disagree with the streamed
+/// layout.
+fn laid_out(desc: &ResourceDesc, t: &texture::Texture) -> Option<AllocationInfo> {
+    let alignment = desc.alignment.max(t.alignment);
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some(AllocationInfo {
+        size: t.size.checked_next_multiple_of(alignment)?,
+        alignment,
+    })
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -200,18 +216,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if desc.dimension != BUFFER
         && let Some(t) = texture_layout(desc)
     {
-        // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB).
-        // The title keeps these sizes in its texture tables, and its streaming
-        // asserts when they disagree with the streamed layout.
-        let alignment = desc.alignment.max(t.alignment);
-        if !alignment.is_power_of_two() {
-            return None;
-        }
-        return Some(AllocationInfo {
-            size: t.size.checked_next_multiple_of(alignment)?,
-            alignment,
-        });
+        return laid_out(desc, &t);
     }
     let bytes = if desc.dimension == BUFFER {
         desc.width
@@ -3055,25 +3060,38 @@ pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
     key
 }
 
-/// The bytes of title memory the mips from `first` on of a texture with the
-/// resource description `desc` take where the title placed it. A title that
-/// streams textures describes every mip of them and has memory for the ones
-/// it streamed in, which a view of it shows: the title puts the
-/// next texture right behind a 1024x1024 one of which 128x128 is there.
+/// [`placed_layout`], and the bytes of title memory the mips from `first`
+/// on take where the title placed the texture (`None` without a size). A
+/// title that streams textures describes every mip of them and has memory
+/// for the ones it streamed in, which a view of it shows: the title puts
+/// the next texture right behind a 1024x1024 one of which 128x128 is there.
 /// (Taken for as long as its description, such a texture lay over its
 /// neighbours: 109,638 views were taken for stale in 8 minutes and showed
 /// nothing from then on, and 700 KB were read for the 12 KB there.)
-pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
+pub(crate) fn placed_layout_from(
+    desc: &[u32; 14],
+    first: u32,
+) -> Option<(texture::Layout, Option<u64>)> {
     let d = ResourceDesc::from_words(desc);
-    if first == 0 || d.dimension == BUFFER {
-        return placed_bytes(desc);
+    if d.dimension == BUFFER {
+        return None;
     }
-    let whole = placed_bytes(desc)?;
-    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
-        return Some(whole);
+    let t = texture_layout(&d)?;
+    let whole = laid_out(&d, &t).map(|f| f.size);
+    let alignment = t.alignment.max(1);
+    let one_plane = t.planes.len() == 1;
+    let layout = t.planes.into_iter().next()?.layout;
+    let bytes = if first == 0 || !one_plane {
+        whole
+    } else {
+        whole.map(|whole| {
+            layout
+                .bytes_from(first)
+                .next_multiple_of(alignment)
+                .min(whole)
+        })
     };
-    let bytes = t.planes[0].layout.bytes_from(first);
-    Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+    Some((layout, bytes))
 }
 
 /// The first mip a placed texture's view shows. Every view kind with
