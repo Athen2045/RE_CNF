@@ -141,12 +141,9 @@ pub(crate) struct Shape {
     /// The host texture's levels.
     levels: u32,
     /// The bytes from the address that hold the uploaded levels: what the
-    /// detiling is handed (the whole layout where the levels are one run
-    /// per slice).
+    /// detiling is handed, read from title memory as one run (the whole
+    /// layout where the levels are one run per slice).
     size: usize,
-    /// The pieces of those bytes read from title memory, (offset, length):
-    /// one run from 0. The rest of the `size` bytes is not read.
-    runs: Vec<(u64, u64)>,
     /// The bytes of the levels shown: the entry's range.
     len: u64,
     /// The host texture's description (the title's from `base` on).
@@ -180,13 +177,14 @@ impl Shape {
         self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
     }
 
+    /// The bytes read from title memory, as [`with_runs`] takes them.
+    fn run(&self) -> [(u64, u64); 1] {
+        [(0, self.size as u64)]
+    }
+
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
     fn meets(&self, start: u64, from: u64, to: u64) -> bool {
-        if self.runs.len() > 1 {
-            self.runs.iter().any(|&(at, len)| start + at < to && start + at + len > from)
-        } else {
-            start < to && start + self.len.max(1) > from
-        }
+        start < to && start + self.len.max(1) > from
     }
 }
 
@@ -260,15 +258,7 @@ fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, 
     if layout.thick || d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
         return None;
     }
-    let end = layout.mips[first as usize..]
-        .iter()
-        .map(|m| match m.tail {
-            Some(_) => layout.alignment,
-            None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes),
-        })
-        .max()
-        .unwrap_or(layout.slice_size)
-        .min(layout.slice_size);
+    let end = layout.level(first, 0).1.min(layout.slice_size);
     Some((0..u64::from(layout.slices)).map(|s| (s * layout.slice_size, end)).collect())
 }
 
@@ -388,14 +378,12 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
     let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
     let size = layout.bytes_from(held);
-    let (size, runs) = (size as usize, vec![(0, size)]);
-    let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
+    let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size);
     Some(Shape {
         base,
         held,
         levels: mips - base,
-        size,
-        runs,
+        size: size as usize,
         len,
         desc: crate::resource::placed_desc_from(key, base, mips),
         footprints: OnceLock::new(),
@@ -981,13 +969,23 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     };
     let mut hash = None;
-    let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &late.shape.runs));
-        }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
-    });
+    let reader = if by_drain {
+        Reader::Drain
+    } else {
+        Reader::Thread
+    };
+    let (detiled, _missing) = with_runs(
+        late.address,
+        late.shape.size,
+        &late.shape.run(),
+        reader,
+        |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &late.shape.run()));
+            }
+            crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        },
+    );
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
         // Released while it was read: the bytes may be anything.
@@ -1253,7 +1251,7 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
     }
     add(MISSING_READS, 1);
     add(MISSING_BYTES, missing);
-    let shown: u64 = shape.runs.iter().map(|r| r.1).sum();
+    let shown: u64 = shape.size as u64;
     let seen = format!(
         "{missing:#x} of the {shown:#x} bytes of its shown levels not there at its {} read",
         if at_drain { "drain's" } else { "event's" },
@@ -1284,7 +1282,7 @@ fn complete_from(address: u64, shape: &Shape) -> u32 {
     (shape.held..shape.layout.desc.mips.max(shape.held + 1))
         .find(|&level| match runs(&shape.layout, level) {
             Some(pieces) => there(&pieces),
-            None => level == shape.held && there(&shape.runs),
+            None => level == shape.held && there(&shape.run()),
         })
         .unwrap_or(crate::texlevels::NONE_THERE)
 }
@@ -2869,7 +2867,7 @@ struct Filled {
 /// was worked out for.
 struct Fed {
     host: std::sync::Weak<crate::resource::HostTexture>,
-    layout: larp_formats::texture::Layout,
+    layout: Arc<larp_formats::texture::Layout>,
     /// By the first level uploaded (0: all).
     footprints: Vec<(u32, Arc<Footprints>)>,
 }
@@ -3337,15 +3335,30 @@ fn feed_made(
         }
         let key = t.resource as usize;
         let known = with_objects(|o| {
-            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))).map(|f| f.layout.clone())
+            o.fed
+                .get(&key)
+                .filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host)))
+                .map(|f| f.layout.clone())
         });
         let layout = known.or_else(|| {
-            let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
+            let layout = crate::resource::texture_layout(&t.desc)?
+                .planes
+                .into_iter()
+                .next()?
+                .layout;
             if layout.desc.swizzle.xor() {
                 return None;
             }
+            let layout = Arc::new(layout);
             with_objects(|o| {
-                o.fed.insert(key, Fed { host: Arc::downgrade(&host), layout: layout.clone(), footprints: Vec::new() })
+                o.fed.insert(
+                    key,
+                    Fed {
+                        host: Arc::downgrade(&host),
+                        layout: layout.clone(),
+                        footprints: Vec::new(),
+                    },
+                )
             });
             Some(layout)
         });
@@ -3817,8 +3830,10 @@ fn check(frame: u64) {
     });
     let began = std::time::Instant::now();
     for (address, shape, hash, serial) in batch {
-        let (now, _) = with_runs(address, shape.size, &shape.runs, Reader::Check, |b| hash_runs(b, &shape.runs));
-        add(CHECK_BYTES, shape.runs.iter().map(|r| r.1).sum());
+        let (now, _) = with_runs(address, shape.size, &shape.run(), Reader::Check, |b| {
+            hash_runs(b, &shape.run())
+        });
+        add(CHECK_BYTES, shape.size as u64);
         if now == hash {
             continue;
         }

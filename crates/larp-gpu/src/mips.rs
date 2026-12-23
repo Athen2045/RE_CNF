@@ -1214,18 +1214,6 @@ fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::
     crate::resource::placed_layout(&k)
 }
 
-/// Where the layout puts level `level` of slice `slice` in the range's
-/// image: `[start, end)`.
-fn place(layout: &larp_formats::texture::Layout, level: u32, slice: u32) -> (u64, u64) {
-    let m = &layout.mips[level as usize];
-    let start = u64::from(slice) * layout.slice_size + m.offset;
-    let extent = match m.tail {
-        Some(_) => layout.alignment,
-        None => u64::from(m.pitch) * u64::from(m.rows) * u64::from(layout.desc.element_bytes),
-    };
-    (start, start + extent)
-}
-
 /// The subresource of `hosted` (of `shape`) that holds title level `level`
 /// of slice `slice`, if it holds it.
 fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option<u32> {
@@ -1279,7 +1267,11 @@ fn relocated(
     r.slice_size = len;
     r.size = len;
     for (level, m) in r.mips.iter_mut().enumerate() {
-        m.offset = if pieces.contains(&(level as u32 + shift, slice)) { place(layout, level as u32, slice).0 - offset } else { 0 };
+        m.offset = if pieces.contains(&(level as u32 + shift, slice)) {
+            layout.level(level as u32, slice).0 - offset
+        } else {
+            0
+        };
     }
     r
 }
@@ -1329,7 +1321,7 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    let slices = if three_d { 1 } else { layout.slices };
+    let slices = layout.array_slices();
     let mut pieces = Vec::new();
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
         for slice in 0..slices {
@@ -1337,7 +1329,7 @@ fn detile(
                 pieces.push((level, slice));
                 continue;
             }
-            let (a, b) = place(layout, level - shift, slice);
+            let (a, b) = layout.level(level - shift, slice);
             if a >= offset && b <= end {
                 pieces.push((level, slice));
             } else if a < end && b > offset {
@@ -1378,14 +1370,20 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let moved;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            moved = relocated(layout, slice, offset, len, &pieces, shift);
+            (&moved, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1473,7 +1471,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let slices = layout.array_slices();
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
@@ -1967,11 +1965,22 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // SAFETY: the texture's bytes, which the title's own constructor
             // gave the card as its memory: committed and readable, written
             // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(
+                shape,
+                hosted,
+                (0, mips),
+                0,
+                bytes,
+                false,
+                None,
+                LOADED_BYTES,
+                false,
+            );
             let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+            let slices = layout.array_slices();
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
             if d.misplaced || missing > 0 {
                 premise(PLACE, || {
@@ -2351,22 +2360,23 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
-    let layout = with_mips(|m| match record(m, handle) {
-        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
+    let shape = with_mips(|m| match record(m, handle) {
+        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.clone()),
         _ => None,
     });
-    let Some(layout) = layout else {
+    let Some(shape) = shape else {
         premise(NOT_READ, || format!("the memory of loaded handle {handle:#x} asked for: it has no texture"));
         return None;
     };
+    let layout = shape.layout();
     let len = len.min(layout.size as usize);
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
-    let slices = if three_d { 1 } else { layout.slices };
+    let slices = layout.array_slices();
     let mut tiled = vec![0u8; layout.size as usize];
     for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
         let mut image = None;
         for slice in 0..slices {
-            if place(&layout, level, slice).0 >= len as u64 {
+            if layout.level(level, slice).0 >= len as u64 {
                 continue;
             }
             if image.is_none() {
