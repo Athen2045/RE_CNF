@@ -129,6 +129,9 @@ mod writers;
 mod single_owner;
 mod usage;
 
+/// The thread that makes the copy queue's calls.
+mod copyhelper;
+
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use hostmem::title_wc_heap;
 pub use longframes::{last_frame, recording, streamed_in};

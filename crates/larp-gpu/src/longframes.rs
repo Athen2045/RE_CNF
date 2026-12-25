@@ -138,6 +138,7 @@ impl Longframes {
         ];
         if let Some(last) = self.last.replace(now) {
             let since = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+            crate::copyhelper::presented(us, &since);
             self.frames.push((us, since));
         }
     }

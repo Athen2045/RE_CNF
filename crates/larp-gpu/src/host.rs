@@ -98,7 +98,8 @@ pub(crate) struct Host {
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
     copy_fence: ID3D12Fence,
-    /// The last value signalled on `copy_fence` (sent under the submission
+    /// The last value signalled on `copy_fence`, or whose signal is given to
+    /// the copy queue's thread (`crate::copyhelper`; under the submission
     /// lock).
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
@@ -248,6 +249,7 @@ const COPY_CLASSES: usize = 4;
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory.
+#[derive(Clone)]
 pub(crate) struct CopyUp {
     pub(crate) class: CopyClass,
     pub(crate) to: ID3D12Resource,
@@ -569,7 +571,7 @@ pub(crate) fn copy_line(frames: f64) {
     let line = format!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} sends in {:.1} runs, {:.1} lists, \
-         {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached{}",
         h.0,
         h.1,
         o.0,
@@ -584,11 +586,12 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        crate::copyhelper::said(frames),
     );
-    // With the card's times (`LARP_CARD_TIMES`) it is part of the submit
-    // path's account, at INFO.
-    if crate::cardzones::times() {
-        tracing::info!("{line} (LARP_CARD_TIMES)");
+    // With the submit path timed (`LARP_CARD_TIMES`, `LARP_SUBMIT_TIMES`) it
+    // is part of its account, at INFO.
+    if crate::submitzones::times() {
+        tracing::info!("{line}");
     } else {
         tracing::debug!("{line}");
     }
@@ -6367,7 +6370,7 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
-            self.copy_send(number, &copies);
+            self.copy_send(number, copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -6460,13 +6463,26 @@ impl Host {
     /// that one submission's sends of every class take one signal. The lists
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
-    /// to keep until then.
-    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
-        let _zone = larp_tracy::zone!("copy_send");
+    /// to keep until then. The calls are made by the copy queue's thread
+    /// (`crate::copyhelper`) unless that is off.
+    pub(crate) fn copy_send(&self, number: u64, copies: Vec<CopyUp>) {
         if copies.is_empty() {
             return;
         }
         crate::submitzones::did(|| (copies.len(), copies.iter().map(|c| c.len).sum()));
+        if crate::copyhelper::on() {
+            crate::copyhelper::give(crate::copyhelper::Job::Copies { number, copies });
+        } else {
+            self.copies_now(number, &copies);
+        }
+        // (Here, not where the lists are sent: the next submission's queue
+        // goes behind them whether they are on the copy queue yet or not.)
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    /// [`Host::copy_send`]'s calls, on this thread.
+    pub(crate) fn copies_now(&self, number: u64, copies: &[CopyUp]) {
+        let _zone = larp_tracy::zone!("copy_send");
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
         let runs = copy_runs(&places);
         COPY_COUNTS[COPY_SEND_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -6500,7 +6516,6 @@ impl Host {
                 COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
     }
 
@@ -6548,7 +6563,30 @@ impl Host {
             COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    /// The copy queue's fence signalled at `value` ([`Host::behind_copies`]),
+    /// on this thread.
+    pub(crate) fn copies_signal_now(&self, value: u64) {
+        // SAFETY: our queue and its fence.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!(
+                "the copy queue's fence could not be signalled ({e})"
+            ));
+        }
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The copy queue's wait for the tile mappings' fence at `value`
+    /// ([`Host::copies_behind_tiles`]), on this thread.
+    pub(crate) fn copies_wait_now(&self, value: u64) {
+        // SAFETY: our queue and a fence of ours, at a value whose signal is
+        // on the graphics queue.
+        if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
+            fail(format_args!(
+                "the copy queue could not be told to wait for the tile mappings ({e})"
+            ));
+        }
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -6563,12 +6601,13 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            // Behind the copies, on whichever thread their calls are made.
+            if crate::copyhelper::on() {
+                crate::copyhelper::give(crate::copyhelper::Job::Signal(value));
+            } else {
+                self.copies_signal_now(value);
             }
             self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -6582,7 +6621,8 @@ impl Host {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
-        // signal is on the copy queue.
+        // signal is on the copy queue, or given to its thread, which ends the
+        // run if it cannot make it: a queue may wait for a value to come.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
@@ -6610,7 +6650,7 @@ impl Host {
         }
         crate::sparse::send(self);
         self.copies_behind_tiles();
-        self.copy_send(number, &copies);
+        self.copy_send(number, copies.clone());
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
@@ -8542,10 +8582,10 @@ impl Host {
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
         }
-        // SAFETY: our queue and a fence of ours, at a value whose signal is
-        // on the graphics queue.
-        if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
-            fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
+        if crate::copyhelper::on() {
+            crate::copyhelper::give(crate::copyhelper::Job::BehindTiles(value));
+        } else {
+            self.copies_wait_now(value);
         }
         crate::pieces::copies_waited();
     }
@@ -12713,6 +12753,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::dlss::report_colour();
             crate::submitzones::report_alone();
             let every = ON_EVERY_REPORT
                 .lock()
@@ -13869,7 +13910,7 @@ fn skip_empty_lists() -> bool {
 
 /// A switch's value: unset, or anything but `0` / `off` (trimmed: a `.cmd`'s
 /// `set X=0 ` keeps the space).
-fn switch_on(value: Option<&str>) -> bool {
+pub(crate) fn switch_on(value: Option<&str>) -> bool {
     value.is_none_or(|v| {
         let v = v.trim();
         v != "0" && !v.eq_ignore_ascii_case("off")
@@ -13909,5 +13950,147 @@ mod skip_tests {
         // A copy all of whose bytes a later one writes is left out.
         let copies = [(1, 0, 8), (1, 0, 16)];
         assert_eq!(copy_runs(&copies), vec![vec![1]]);
+    }
+}
+
+/// The copy queue's path on a real card ([`Host::copy_send`],
+/// [`Host::behind_copies`], `crate::copyhelper`); no game files.
+#[cfg(test)]
+mod copy_queue_tests {
+    use super::*;
+
+    /// Submissions in flight whose upload memory is written again as soon as
+    /// they have finished, their copies over one another's bytes: the card
+    /// reads at each what the copies given before it leave. Needs a D3D12
+    /// device: `cargo test -p larp-gpu --release -- --ignored card_reads`,
+    /// again with `LARP_COPY_HELPER=0` for the calls on this thread and
+    /// `alternate` for turns (of 5 ms here).
+    #[test]
+    #[ignore = "needs a D3D12 device"]
+    fn card_reads_what_was_given_before_it() {
+        const SIZE: usize = 4 << 20;
+        const DEPTH: usize = 3;
+        const COPIES: usize = 900;
+        let host = host().expect("a D3D12 device");
+        let card = host
+            .uav_buffer(Pool::Copies, SIZE as u64)
+            .expect("card buffer");
+        let ups: Vec<_> = (0..DEPTH)
+            .map(|_| {
+                host.upload_buffer(Pool::Copies, 2 * SIZE as u64)
+                    .expect("upload")
+            })
+            .collect();
+        let backs: Vec<_> = (0..DEPTH)
+            .map(|_| {
+                host.read_back_buffer(Pool::Copies, SIZE as u64)
+                    .expect("read back")
+            })
+            .collect();
+        let mut truth = vec![0u8; SIZE];
+        // Per slot: its submission, its fence value, what the card should read.
+        let mut flying: Vec<Option<(u64, u64, Vec<u8>)>> = vec![None; DEPTH];
+        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let land = |slot: usize, flight: Option<(u64, u64, Vec<u8>)>| {
+            let Some((number, value, should)) = flight else {
+                return;
+            };
+            let began = std::time::Instant::now();
+            // SAFETY: plain queries of our fence; the read-back buffer's
+            // copy has finished once it has the value.
+            unsafe {
+                while host.fences[crate::queues::GRAPHICS].GetCompletedValue() < value {
+                    assert!(
+                        began.elapsed().as_secs() < 10,
+                        "submission {number} did not finish"
+                    );
+                    std::thread::yield_now();
+                }
+                let mut data = std::ptr::null_mut();
+                backs[slot].Map(0, None, Some(&mut data)).expect("mapped");
+                let got = std::slice::from_raw_parts(data.cast::<u8>(), SIZE);
+                let wrong = got.iter().zip(&should).filter(|(a, b)| a != b).count();
+                backs[slot].Unmap(0, None);
+                assert_eq!(wrong, 0, "submission {number}: bytes that differ");
+            }
+            FINISHED.store(number, Ordering::Release);
+        };
+        // The buffer's first bytes: all given.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut given = 0.0;
+        let (mut helped, mut changes) = (false, 0);
+        for number in 1..=400u64 {
+            let slot = number as usize % DEPTH;
+            land(slot, flying[slot].take());
+            let (upload, data) = &ups[slot];
+            let mut cut = 0usize;
+            let mut copies = Vec::new();
+            for i in 0..COPIES {
+                let (at, len) = match (number, i) {
+                    (1, 0) => (0, SIZE),
+                    _ => {
+                        let len = 16 * (1 + random() as usize % 128);
+                        (random() as usize % (SIZE - len), len)
+                    }
+                };
+                let byte = random() as u8;
+                truth[at..at + len].fill(byte);
+                // SAFETY: mapped upload memory of 2 * SIZE bytes: SIZE at
+                // most for the first copy, 900 * 2 KB for the others.
+                unsafe { data.add(cut).write_bytes(byte, len) };
+                copies.push(CopyUp {
+                    class: CopyClass::Heap,
+                    to: card.clone(),
+                    from: upload.clone(),
+                    offset: cut as u64,
+                    at: at as u64,
+                    len: len as u64,
+                });
+                cut += len;
+            }
+            let began = std::time::Instant::now();
+            // (Now and then behind a value of the tile mappings' fence, which
+            // the graphics queue signals.)
+            if number % 5 == 0 {
+                host.geometry_tiles_sent();
+                host.copies_behind_tiles();
+            }
+            let rest = copies.split_off(COPIES / 2);
+            host.copy_send(number, copies);
+            host.copy_send(number, rest);
+            host.behind_copies(crate::queues::GRAPHICS);
+            let now = crate::copyhelper::on();
+            changes += u32::from(now != helped);
+            helped = now;
+            given += began.elapsed().as_secs_f64() * 1e3;
+            let (lease, list) = host.small_list().expect("a list");
+            // SAFETY: an open list; live buffers of SIZE bytes.
+            unsafe {
+                list.CopyBufferRegion(&backs[slot], 0, &card, 0, SIZE as u64);
+                list.Close().expect("closed");
+            }
+            let lists = [list.cast().ok()];
+            let value = host
+                .send_lists(&mut submitted, crate::queues::GRAPHICS, &lists)
+                .expect("sent");
+            keep_small(number, (lease, list), Vec::new());
+            flying[slot] = Some((number, value, truth.clone()));
+        }
+        for number in 401..=400 + DEPTH as u64 {
+            let slot = number as usize % DEPTH;
+            land(slot, flying[slot].take());
+        }
+        println!(
+            "helper {} ({changes} changes): {:.3} ms a submission of {COPIES} copies on the submitting thread{}",
+            crate::copyhelper::on(),
+            given / 400.0,
+            crate::copyhelper::said(400.0)
+        );
     }
 }

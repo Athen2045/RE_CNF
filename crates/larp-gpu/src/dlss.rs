@@ -959,6 +959,62 @@ static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 #[cfg(feature = "diagnostics")]
 static PRE_EXPOSURE: Mutex<Option<([f32; 2], u64)>> = Mutex::new(None);
 
+/// What the dispatches since the last report said of the picture's
+/// brightness ([`report_colour`]).
+struct ColourSeen {
+    /// The host copies' formats of the title's colour and output, as the
+    /// last dispatch had them (0: no host copy).
+    formats: [i32; 2],
+    /// The title passed an exposure texture.
+    exposure: bool,
+    /// The pre-exposure: least, most, last.
+    pre_exposure: [f32; 3],
+}
+
+static COLOUR: Mutex<Option<ColourSeen>> = Mutex::new(None);
+
+/// A dispatch's part in [`ColourSeen`], with the card's times on
+/// (`crate::cardzones::times`): once a frame.
+fn note_colour(color: This, exposure: This, out: This, pre_exposure: f32) {
+    let format = |resource: This| {
+        if resource.is_null() {
+            return 0;
+        }
+        // SAFETY: a live host resource; asks for its description.
+        crate::resource::host_resource(resource).map_or(0, |r| unsafe { r.GetDesc() }.Format.0)
+    };
+    let mut seen = COLOUR.lock().unwrap_or_else(|e| e.into_inner());
+    let [least, most, _] = seen.as_ref().map_or([pre_exposure; 3], |s| s.pre_exposure);
+    *seen = Some(ColourSeen {
+        formats: [format(color), format(out)],
+        exposure: !exposure.is_null(),
+        pre_exposure: [
+            least.min(pre_exposure),
+            most.max(pre_exposure),
+            pre_exposure,
+        ],
+    });
+}
+
+/// With the card's times on: the formats of the picture the upscaler reads
+/// and writes, and the pre-exposure the title has it in. A picture kept very
+/// dark in R11G11B10 loses its steps (flat patches with coloured edges).
+pub(crate) fn report_colour() {
+    let Some(s) = COLOUR.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    tracing::info!(
+        "upscaler's picture (LARP_CARD_TIMES): colour format {}, output format {} (26: R11G11B10, 10: 16-bit float), \
+         exposure texture {}, pre-exposure {:e} to {:e}, last {:e}",
+        s.formats[0],
+        s.formats[1],
+        if s.exposure { "given" } else { "not given" },
+        s.pre_exposure[0],
+        s.pre_exposure[1],
+        s.pre_exposure[2],
+    );
+}
+
 /// Diagnostics: what a dispatch asks, as far as it stays the same from
 /// frame to frame: the five resources (colour, depth, motion vectors,
 /// exposure, output), the render and output sizes, a reset, and whether
@@ -1448,6 +1504,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    if crate::cardzones::times() {
+        note_colour(color, exposure, out, pre_exposure);
+    }
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }

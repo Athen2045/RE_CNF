@@ -129,6 +129,8 @@ thread_local! {
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
     /// The place or stage this thread is in, and since when (timed only).
     static TIMED: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
+    /// This thread's host calls are not the submit path's ([`apart`]).
+    static APART: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Each place's times and the waits' and host calls' (timed only): how
@@ -140,7 +142,7 @@ static DONE: [[AtomicU64; 2]; PLACES] = [const { [const { AtomicU64::new(0) }; 2
 
 /// Whether the places are timed: with the card's times, or alone
 /// (`LARP_SUBMIT_TIMES` set and not 0).
-fn times() -> bool {
+pub(crate) fn times() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         crate::cardzones::times()
@@ -467,10 +469,16 @@ impl Drop for Within {
     }
 }
 
+/// This thread's host calls are left out of the submit path's times from here
+/// on (the copy queue's thread, `crate::copyhelper`, which counts its own).
+pub(crate) fn apart() {
+    APART.set(true);
+}
+
 /// A wait or host call, until the guard goes.
 pub(crate) fn within(kind: Kind) -> Within {
     use larp_tracy::location as at;
-    let timed = times().then(|| (kind, Instant::now()));
+    let timed = (times() && !APART.get()).then(|| (kind, Instant::now()));
     if !larp_tracy::connected() {
         return Within {
             _zone: Zone::off(),
