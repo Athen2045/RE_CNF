@@ -47,6 +47,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// How much of the title's upscaler level bias its textures get
+    /// (`larp_gpu::sampler`): 0 none, 1 one level less, 2 all of it.
+    TextureSharpness,
     /// The strength of the pad's vibration (`larp_hle` `gameinput::feel`):
     /// 0 none, 1 as the title asks, to 2.
     Vibration,
@@ -76,6 +79,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::TextureSharpness => Some("sharp"),
             Target::Vibration => Some("100%"),
             Target::FpsCounter => Some("off"),
             Target::FpsCorner => Some("top left"),
@@ -90,6 +94,7 @@ impl Target {
             Target::UpscalerScale => Some(0.5),
             Target::Sharpening | Target::FrameGeneration | Target::TextureDetail => Some(0.0),
             Target::Reflex | Target::Vibration => Some(1.0),
+            Target::TextureSharpness => Some(2.0),
             Target::FpsCounter | Target::FpsCorner => Some(0.0),
         }
     }
@@ -106,6 +111,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
             | Target::Vibration
             | Target::FpsCounter
             | Target::FpsCorner => false,
@@ -146,7 +152,7 @@ pub enum When {
     /// effect at once.
     Reset,
     /// At the next start, for the reason given: the field's only reader
-    /// runs once. An option declared so is given at the launch alone
+    /// runs once. A field of the title's declared so is given at the launch alone
     /// ([`Setting::at_launch`]).
     Start(&'static str),
 }
@@ -190,12 +196,14 @@ pub struct Setting {
 
 impl Setting {
     /// Whether the option is given at the launch alone, by its environment
-    /// variable: one the title takes only at its start ([`When::Start`]).
+    /// variable: a field of the title's that it takes only at its start
+    /// ([`When::Start`]). One of the layer's own that waits for the next
+    /// start is in the file and the menu like the others.
     /// It is in neither the file nor the menu, where a choice would do
     /// nothing until the game is started again; what starts the game names
     /// it.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.when, When::Start(_))
+        matches!(self.when, When::Start(_)) && self.target.in_block()
     }
 }
 
@@ -368,6 +376,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "texture_sharpness",
+        page: Page::Picture,
+        label: "Texture sharpness",
+        about: "Sharp shows textures as crisp as the game asks for when upscaling. Try Soft if grates or cloth shimmer. Off looks blurry.",
+        target: Target::TextureSharpness,
+        choices: &[c("off", 0.0), c("soft", 1.0), c("sharp", 2.0)],
+        when: When::Start("the title's samplers are made with it"),
+        env: Some("LARP_TEXTURE_SHARPNESS"),
     },
     Setting {
         key: "controller_vibration",
@@ -589,5 +607,5 @@ pub const SETTINGS: &[Setting] = &[
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Draws parts you hardly notice with less detail. On is faster and slightly softer.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time of day effects", "Changes of light and color through the day. Higher looks better and is slower.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("manual_mip_bias", "Texture sharpness", "Below 0 makes textures sharper but can shimmer; above 0 makes them softer.", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("manual_mip_bias", "Texture sharpness by hand", "Used in place of the game's own amount. Below 0 makes textures sharper but can shimmer; above 0 makes them softer.", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];

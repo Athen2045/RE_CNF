@@ -59,6 +59,7 @@ const TABS: [Tab; 4] = [
                     "upscaler_mode",
                     "upscaler_sharpening",
                     "texture_detail",
+                    "texture_sharpness",
                     "gamma",
                 ],
             ),
