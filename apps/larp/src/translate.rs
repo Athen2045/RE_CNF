@@ -85,6 +85,11 @@ struct Tally {
     /// Compute programs emitted as console waves in two host waves that meet around their LDS
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
+    /// Tables' constant views bound directly (`emit::HostShader::direct_cbvs`):
+    /// the programs with some, how many, and the most dwords of a root
+    /// signature one stage takes, by kind of stage (first, pixel, compute).
+    direct: [usize; 2],
+    root_dwords: [u32; 3],
     lds_meetings: [usize; 2],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
@@ -153,6 +158,11 @@ impl Tally {
         self.live_quad_kills[1] += other.live_quad_kills[1];
         self.live_quads_before += other.live_quads_before;
         self.lds_split += other.lds_split;
+        self.direct[0] += other.direct[0];
+        self.direct[1] += other.direct[1];
+        for (most, n) in self.root_dwords.iter_mut().zip(other.root_dwords) {
+            *most = n.max(*most);
+        }
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
         for (k, n) in other.exports {
@@ -308,6 +318,11 @@ pub fn run(
         "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
+    );
+    println!(
+        "direct       {} programs bind {} of their tables' constants themselves; the most dwords of a root signature a \
+         stage takes: first {}, pixel {}, compute {}",
+        t.direct[0], t.direct[1], t.root_dwords[0], t.root_dwords[1], t.root_dwords[2]
     );
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
@@ -484,7 +499,15 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let emit = || emit::emit(container, p, &program, &s, &i, &r);
+                // As the layer does: a replacement has the lists' interface.
+                let listed = shader_replace::stage_name(p.stage)
+                    .is_some_and(|stage| shader_replace::listed(hash, stage));
+                match if listed {
+                    emit::constants_in_lists(emit)
+                } else {
+                    emit()
+                } {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
@@ -582,6 +605,22 @@ fn check(
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+    }
+    let stage = match shader.stage {
+        HwStage::Cs => 2,
+        HwStage::Ps => 1,
+        _ => 0,
+    };
+    t.root_dwords[stage] = t.root_dwords[stage].max(shader.root_dwords());
+    t.direct[0] += usize::from(!shader.direct_cbvs.is_empty());
+    t.direct[1] += shader.direct_cbvs.len();
+    if t.list {
+        t.lines.push(format!(
+            "{}  root signature: {} dwords, constants bound directly (table, entry) {:?}",
+            label(),
+            shader.root_dwords(),
+            shader.direct_cbvs
+        ));
     }
     // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list

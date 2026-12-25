@@ -421,6 +421,11 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The GPU address of the constants shown at each single slot made a raw
+    /// view of a table's constants ([`Constants::At`]), by title heap and slot: what a
+    /// stage that binds them directly is given ([`State::direct_at`]). A slot
+    /// is the list's until all are given back, when this is emptied.
+    constants_at: crate::host::FastMap<(usize, u32), u64>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -716,6 +721,8 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// The addresses of a stage's direct constants ([`State::direct_at`]).
+    direct: Vec<u64>,
     /// [`State::stage_lists`]: a table's entries named by their bytes'
     /// place that need a view of their own, and the kinds of its twins
     /// (kept here: one of each was allocated per table at every bind).
@@ -735,6 +742,7 @@ impl Scratch {
             words,
             starts,
             selected,
+            direct,
             viewed,
             kinds,
         } = self;
@@ -746,6 +754,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        direct.reuse();
         viewed.reuse();
         kinds.reuse();
     }
@@ -809,6 +818,7 @@ impl State {
         self.persistent.iter_mut().for_each(|b| b.made = false);
         self.singles.1.clear();
         self.list_views.clear();
+        self.constants_at.clear();
         self.tables_gone = true;
     }
 }
@@ -2108,6 +2118,13 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     Some(gpu)
 }
 
+/// The 256 bytes in which constants at the GPU address `gpu` (on 16 bytes)
+/// begin, where a root constant view of them is bound, and the rows of 16
+/// bytes they begin past it.
+fn root_place(gpu: u64) -> (u64, u32) {
+    (gpu & !255, (gpu as u32 & 255) >> 4)
+}
+
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
@@ -2369,6 +2386,7 @@ impl State {
             lent: _,
             singles,
             list_views,
+            constants_at,
             tables_gone,
             upload_blocks,
             part,
@@ -2428,6 +2446,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        constants_at.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3403,6 +3422,12 @@ impl State {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
+            // The constants it reads through root views of their own.
+            let first_rows = if t.host.direct_cbvs.is_empty() {
+                0
+            } else {
+                self.direct_at(t, compute)
+            };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
@@ -3442,6 +3467,10 @@ impl State {
                         });
                         continue;
                     }
+                    if u.root == RootType::Other(larp_shader::emit::USER_CBV_ROWS) {
+                        values[u.index as usize] = first_rows;
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -3460,6 +3489,17 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            for (k, &gpu) in self.scratch.direct[..t.host.direct_cbvs.len()]
+                .iter()
+                .enumerate()
+            {
+                // SAFETY: an open list; the address is in the fed heap's card buffer, which lives
+                // as long as the process, in a buffer the list holds, or in the buffer of zeros.
+                unsafe {
+                    self.sent
+                        .set(list, compute, stage.direct_cbvs + k as u32, Arg::Cbv, gpu)
+                };
+            }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -5074,6 +5114,77 @@ impl State {
         handle
     }
 
+    /// Where the constants lie that the stage of `t` reads directly
+    /// (`HostShader::direct_cbvs`): into `Scratch::direct` the address of
+    /// each root view, on 256 bytes, and as the answer the rows its
+    /// constants begin past it (`larp_shader::emit::USER_CBV_ROWS`). Read
+    /// from the words of the lists the stage was just given
+    /// ([`State::table_lists`], which has done the entries' work): bytes in
+    /// the heap view, or those of a single slot of the list's own. Any other
+    /// word is no constants (a null view, an entry past its table): zeros,
+    /// as through the lists.
+    // shortcut: a root view reaches 64 KiB, so constants of the full 64 KiB that begin off 256
+    // bytes read zeros in their last rows (as many as they begin late).
+    fn direct_at(&mut self, t: &crate::pipeline::Translated, compute: bool) -> u32 {
+        use larp_shader::emit::CONSTANTS_IN_HEAP;
+        let title = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        // (as `stage_lists` keys what it makes)
+        let heap_key = title.map_or(0, |h| std::ptr::from_ref(h) as usize);
+        let (heap, null) = title
+            .and_then(|h| h.host())
+            .map_or((0, 0), |h| (h.heap_view_gpu(), h.title_null()));
+        let zeros = crate::shadow::zeros().unwrap_or(0);
+        let mut direct = std::mem::take(&mut self.scratch.direct);
+        direct.clear();
+        let mut rows = 0;
+        for (k, &(slot, entry)) in t.host.direct_cbvs.iter().enumerate() {
+            let word = self
+                .scratch
+                .starts
+                .iter()
+                .find(|p| p.slot == slot)
+                .and_then(|p| match p.source {
+                    Source::Table(at) => self
+                        .built_ref(compute, at)
+                        .words
+                        .get(entry as usize)
+                        .copied(),
+                    Source::Own(start) => self.scratch.words[start..start + p.len]
+                        .get(entry as usize)
+                        .copied(),
+                });
+            let gpu = match word {
+                Some(w) if w & CONSTANTS_IN_HEAP != 0 && heap != 0 => {
+                    heap + (u64::from(w & !CONSTANTS_IN_HEAP) << 4)
+                }
+                Some(w) => match self.constants_at.get(&(heap_key, w)) {
+                    Some(&gpu) => gpu,
+                    None => {
+                        let shown = w != null && !self.list_views.values().any(|&null| null == w);
+                        if shown {
+                            once!(
+                                slot,
+                                entry,
+                                "direct constants: a table entry read as constants shows another view, it reads zeros \
+                                 (LARP_DIRECT_CONSTANTS=0 reads that view)"
+                            );
+                        }
+                        zeros
+                    }
+                },
+                None => zeros,
+            };
+            let (at, late) = root_place(gpu);
+            direct.push(at);
+            rows |= late << (4 * k);
+        }
+        self.scratch.direct = direct;
+        rows
+    }
+
     /// [`State::table_lists`], with the bind's vectors: the words of the
     /// stage's own lists, where it reads each table's list, the entries a
     /// table selects.
@@ -6061,6 +6172,11 @@ impl State {
                     }
                     Some(Constants::At(buffer, offset)) => {
                         let index = self.single(heap_key, host)?;
+                        // SAFETY: a live buffer.
+                        self.constants_at.insert(
+                            (heap_key, index),
+                            unsafe { buffer.GetGPUVirtualAddress() } + offset,
+                        );
                         // (With the room a constant buffer view of them had:
                         // each source holds them on 256 bytes.)
                         host.raw_at_held(
@@ -7560,6 +7676,13 @@ mod fixed_state_tests {
         let mut diff_depth = vp;
         diff_depth.MaxDepth = 0.5;
         assert!(!viewports_eq(&[vp], &[diff_depth]));
+    }
+
+    #[test]
+    fn direct_constants_are_bound_on_256_bytes_and_read_from_their_row() {
+        assert_eq!(root_place(0x1_2345_6700), (0x1_2345_6700, 0));
+        assert_eq!(root_place(0x1_2345_67f0), (0x1_2345_6700, 15));
+        assert_eq!(root_place(0x1_2345_6810), (0x1_2345_6800, 1));
     }
 
     #[test]

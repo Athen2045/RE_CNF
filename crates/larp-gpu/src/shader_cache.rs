@@ -101,6 +101,16 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// The translation of a program whose code is a replacement's
+/// (`crate::shader_replace`), its constants all read through the lists
+/// (`larp_shader::emit::translate_with_lists`), from the cache when there is
+/// one: an entry of its own.
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-lists.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -207,7 +217,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -285,6 +295,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
+    }
+    word(&mut out, s.direct_cbvs.len() as u32);
+    for &(slot, entry) in &s.direct_cbvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
     }
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
@@ -376,6 +391,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
     let n = r.word()? as usize;
+    let mut direct_cbvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         root_indexed_views.push(RootIndexedView {
@@ -410,6 +430,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        direct_cbvs,
         root_srvs,
         root_uavs,
         root_indexed_views,

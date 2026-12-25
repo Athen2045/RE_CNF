@@ -377,6 +377,9 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// The first of the root parameters of its tables' constants bound
+    /// directly, one each in their order (`HostShader::direct_cbvs`).
+    pub(crate) direct_cbvs: u32,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -397,7 +400,9 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
-    /// It reads its view tables through lists (`t<SLOT_TABLES>`).
+    /// It reads its view tables through lists (`t<SLOT_TABLES>`), or binds
+    /// constants of theirs directly, whose places are read from the lists
+    /// (`HostShader::direct_cbvs`): the lists are made for it.
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
@@ -524,7 +529,7 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !host.direct_cbvs.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -666,6 +671,7 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
+                direct_cbvs: 0,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
@@ -765,6 +771,20 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            stage.direct_cbvs = params.len() as u32;
+            for k in 0..t.direct_cbvs.len() {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(larp_shader::emit::DIRECT_CBVS) + k as u32,
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {

@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{Interface, PCSTR};
+use windows::core::{IUnknown, Interface, PCSTR};
 
 use super::HostShader;
 use super::container::SigElement;
@@ -62,7 +62,8 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
-    /// The default adapter, or WARP with `LARP_WARP=1`.
+    /// The fastest adapter (a laptop's default is its processor's graphics,
+    /// not the card the title is played on), or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -84,7 +85,17 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                let fastest = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .and_then(|f| {
+                        f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                            0,
+                            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        )
+                    })
+                    .and_then(|a| a.cast::<IUnknown>())
+                    .ok();
+                D3D12CreateDevice(fastest.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)
+                    .map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
@@ -158,7 +169,8 @@ impl Host {
         let mut views: Vec<(u8, u8)> = stages
             .iter()
             .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
+                let direct = (0..s.direct_cbvs.len() as u8).map(|k| (super::DIRECT_CBVS + k, 0));
+                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0)).chain(direct);
                 let srvs = s.root_srvs.iter().map(|&r| (r, 1));
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
@@ -582,6 +594,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        direct_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),

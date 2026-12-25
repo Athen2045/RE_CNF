@@ -59,6 +59,8 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    /// See [`super::HostShader::direct_cbvs`].
+    pub direct_cbvs: Vec<(u8, u32)>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
@@ -75,6 +77,24 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+}
+
+impl Lowered {
+    /// See [`super::HostShader::root_dwords`].
+    fn root_dwords(&self) -> u32 {
+        let user = self
+            .user_data
+            .iter()
+            .map(|u| u.index + 1)
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(4);
+        super::root_dwords(
+            user,
+            &self.root_srvs,
+            self.root_cbvs.len() + self.root_uavs.len() + self.direct_cbvs.len(),
+        )
+    }
 }
 
 pub(crate) struct Parts<'a> {
@@ -104,13 +124,28 @@ enum Stop {
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
+    let most = DirectMost::keep();
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
-            Ok(l) => return Ok(l),
+            Ok(l) => {
+                // Too many direct constants for the stage's share of the root signature:
+                // once more with as many fewer.
+                let over = l
+                    .root_dwords()
+                    .saturating_sub(direct_budget(parts.native.stage));
+                if over == 0 || l.direct_cbvs.is_empty() {
+                    return Ok(l);
+                }
+                most.set(
+                    l.direct_cbvs
+                        .len()
+                        .saturating_sub(over.div_ceil(2) as usize),
+                );
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -315,6 +350,12 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// The tables' constant views bound directly, by root parameter and
+    /// entry ([`super::HostShader::direct_cbvs`]), chosen before the code is
+    /// lowered; and by their number, the first row of each once asked for
+    /// ([`super::shader::USER_CBV_ROWS`]).
+    direct: Vec<(u8, u32)>,
+    direct_rows: HashMap<usize, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2101,6 +2142,60 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The most direct constants a program gets now ([`with_direct_most`]).
+    static DIRECT_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(super::shader::DIRECT_CBVS_MOST) };
+}
+
+/// Runs `f` with at most `most` constant views bound directly by a program
+/// ([`super::HostShader::direct_cbvs`]).
+pub(super) fn with_direct_most<R>(most: usize, f: impl FnOnce() -> R) -> R {
+    let kept = DirectMost::keep();
+    kept.set(most);
+    f()
+}
+
+/// [`DIRECT_MOST`] as it was, put back when this goes.
+struct DirectMost(usize);
+
+impl DirectMost {
+    fn keep() -> Self {
+        DirectMost(DIRECT_MOST.get())
+    }
+
+    fn set(&self, most: usize) {
+        DIRECT_MOST.set(most.min(self.0));
+    }
+}
+
+impl Drop for DirectMost {
+    fn drop(&mut self) {
+        DIRECT_MOST.set(self.0);
+    }
+}
+
+/// The dwords of the root signature a stage may take with direct constants:
+/// 64 are for all stages of a pipeline, so a first stage and a pixel stage
+/// have half each. (Without direct constants the most of this title's
+/// programs is 31 for a first stage and 27 for a pixel stage, over the
+/// 19135 programs of `created-shaders.bin`, build b99f876b.)
+fn direct_budget(stage: HwStage) -> u32 {
+    if stage == HwStage::Cs { 64 } else { 32 }
+}
+
+/// Whether tables' constants are bound directly at all: not with
+/// `LARP_DIRECT_CONSTANTS=0`.
+fn direct_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_DIRECT_CONSTANTS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The places read most, `most` of them at most, by weight and then by place
+/// (so that a program is translated the same every time).
+fn most_read(reads: BTreeMap<(u8, u32), u32>, most: usize) -> Vec<(u8, u32)> {
+    let mut places: Vec<_> = reads.into_iter().collect();
+    places.sort_by_key(|&(place, n)| (std::cmp::Reverse(n), place));
+    places.truncate(most);
+    places.into_iter().map(|(place, _)| place).collect()
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -2733,6 +2828,8 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
+            direct: Vec::new(),
+            direct_rows: HashMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -3425,6 +3522,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        self.direct = self.choose_direct();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -3566,7 +3664,14 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        // (the direct constants' registers are named by `direct_cbvs`)
+        let root_cbvs = self
+            .s
+            .root_cbvs
+            .iter()
+            .map(|r| r.0)
+            .filter(|&r| r < super::shader::DIRECT_CBVS)
+            .collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -3579,6 +3684,7 @@ impl<'a> Lower<'a> {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            direct_cbvs: std::mem::take(&mut self.direct),
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
@@ -8066,6 +8172,47 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A table's constant view bound directly ([`Self::direct_constants`]).
+        if let Some((h, first)) = self.direct_constants(src) {
+            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let four = self.s.m.i32(4);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base.wrapping_add(4 * k);
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let row = self.s.m.i32(byte >> 4);
+                                let row = self.s.m.bin(c, Bin::Add, first, row);
+                                let (ty, args) = (self.s.t.cbuf_ret, [h, row]);
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    ty,
+                                    59,
+                                    &args,
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        let early = self.s.m.bin(c, Bin::Shl, first, four);
+                        let a = self.s.m.bin(c, Bin::Add, a, early);
+                        self.cbuffer_dword(h, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -9001,6 +9148,73 @@ impl<'a> Lower<'a> {
             self.constants.insert((c, *load, *first), (h, at));
         }
         Ok(Some((h, at)))
+    }
+
+    /// The tables' constant views to bind directly
+    /// ([`super::HostShader::direct_cbvs`]): those read by scalar loads at a
+    /// fixed place of a table, the most read first (by the rows its loads
+    /// name in the code). A load whose descriptor is each lane's own (a
+    /// waterfall loop's) and vector loads, which read rows lane by lane,
+    /// stay with the lists: a constant buffer read at a row that differs
+    /// between lanes is slow.
+    fn choose_direct(&self) -> Vec<(u8, u32)> {
+        let most = DIRECT_MOST.get();
+        if most == 0 || !direct_on() {
+            return Vec::new();
+        }
+        let mut reads = BTreeMap::new();
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !matches!(inst.fields, Fields::Smem { .. })
+                    || !inst.name().starts_with("s_buffer_load_dword")
+                {
+                    continue;
+                }
+                if let Some(&src) = self.descriptors.get(&((b, i), false))
+                    && let Some(place) = self.direct_place(src)
+                {
+                    *reads.entry(place).or_insert(0) += (inst.writes.len() as u32).div_ceil(4);
+                }
+            }
+        }
+        most_read(reads, most)
+    }
+
+    /// The table and entry of `src` when a scalar load through it may read a
+    /// constant buffer bound for that entry.
+    fn direct_place(&self, src: &Source) -> Option<(u8, u32)> {
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load)
+            || self.used_kind(src)?.kind != ResourceType::Cbv
+        {
+            return None;
+        }
+        let (slot, dword) = self.table_place(src)?;
+        dword.is_multiple_of(8).then_some((slot, dword / 8))
+    }
+
+    /// The constant buffer bound for the constant view `src` names, and the
+    /// row at which its constants begin there (made in the entry block); none
+    /// for a view not bound directly.
+    fn direct_constants(&mut self, src: &Source) -> Option<(V, V)> {
+        let place = self.direct_place(src)?;
+        let k = self.direct.iter().position(|&d| d == place)?;
+        let h = self.s.root_cbv_handle(super::shader::DIRECT_CBVS + k as u8);
+        let first = match self.direct_rows.get(&k) {
+            Some(&first) => first,
+            None => {
+                let rows = self.host_word(RootType::Other(super::shader::USER_CBV_ROWS), 0, 0);
+                let (entry, shift, mask) =
+                    (self.s.entry, self.s.m.i32(4 * k as u32), self.s.m.i32(15));
+                let first = self.s.m.bin(entry, Bin::LShr, rows, shift);
+                let first = self.s.m.bin(entry, Bin::And, first, mask);
+                self.direct_rows.insert(k, first);
+                first
+            }
+        };
+        Some((h, first))
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -14786,6 +15000,29 @@ mod point_rounds_tests {
         assert!(!point_rounds(0x92 | 1 << 27, 0), "truncates");
         assert!(!point_rounds(0x92, 1 << 20), "bilinear");
         assert!(!point_rounds(0x92, 2 << 26), "between two levels");
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::{DIRECT_MOST, most_read, with_direct_most};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn the_most_read_places_come_first_and_ties_by_place() {
+        let reads = BTreeMap::from([((1, 7), 2), ((0, 3), 5), ((0, 1), 2), ((2, 0), 1)]);
+        assert_eq!(most_read(reads.clone(), 3), [(0, 3), (0, 1), (1, 7)]);
+        assert_eq!(most_read(reads, 0), []);
+    }
+
+    #[test]
+    fn a_limit_ends_with_its_scope_and_never_grows_inside() {
+        let whole = DIRECT_MOST.get();
+        with_direct_most(3, || {
+            assert_eq!(DIRECT_MOST.get(), 3);
+            with_direct_most(5, || assert_eq!(DIRECT_MOST.get(), 3));
+        });
+        assert_eq!(DIRECT_MOST.get(), whole);
     }
 }
 

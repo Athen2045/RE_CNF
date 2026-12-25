@@ -597,6 +597,14 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether the folder has a file for program `hash` of `stage`: its
+/// translation is then made with every constant view read through the lists
+/// (`larp_shader::emit::translate_with_lists`), the bindings the
+/// replacements are written for.
+pub fn listed(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -727,6 +735,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        direct_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),

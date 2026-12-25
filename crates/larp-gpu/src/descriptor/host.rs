@@ -35,8 +35,9 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
-    /// the lock whether its making was tried ([`HostHeap::heap_view`]).
-    heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// the lock whether its making was tried ([`HostHeap::heap_view`]);
+    /// third, the GPU address of its first byte.
+    heap_view: ([std::sync::atomic::AtomicU64; 3], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
@@ -1050,9 +1051,17 @@ impl HostHeap {
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
+        // SAFETY: a live buffer.
+        range[2].store(unsafe { buffer.GetGPUVirtualAddress() }, Release);
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// The GPU address of the first byte of the heap view
+    /// ([`HostHeap::heap_view`]), 0 with none.
+    pub(crate) fn heap_view_gpu(&self) -> u64 {
+        self.heap_view.0[2].load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a

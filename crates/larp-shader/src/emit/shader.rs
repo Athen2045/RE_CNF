@@ -13,6 +13,14 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The first register of a stage's direct constants: `b<DIRECT_CBVS + k>` in
+/// [`ROOT_CBV_SPACE`], entry k of [`super::HostShader::direct_cbvs`] (the
+/// title's own root parameters are far below it).
+pub const DIRECT_CBVS: u8 = 128;
+/// The most direct constants a stage has: [`USER_CBV_ROWS`] holds four bits
+/// for each.
+pub const DIRECT_CBVS_MOST: usize = 8;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -188,6 +196,12 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// rows read at an unknown row are always right. From larpcity/larp 038c34e
 /// (2026-12-08, GPL-3.0-or-later; #433, #2811).
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: for each direct
+/// constant view k ([`DIRECT_CBVS`]) the rows of 16 bytes its constants begin
+/// past the root view's address, in bits 4k to 4k + 3. A root view begins on
+/// 256 bytes; the title's constants begin on 16. The shader adds them to the
+/// rows it reads, so nothing is copied for it.
+pub const USER_CBV_ROWS: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
