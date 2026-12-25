@@ -132,6 +132,48 @@ pub struct AsyncQueue {
     pub event_create: usize,
 }
 
+/// What the build sizes for six async compute contexts, made to hold the
+/// eight that eight recording threads need. A context's slot is 5 + the
+/// bit it takes from `mask` (its maker, title+0x1c2b790, called by nothing
+/// but the start of the recording threads; its destructor, +0x24753a0,
+/// gives the bit back), and the slot is the top byte of its sync points.
+/// The graphics contexts' slots (`Subrender::context_slots`) are another
+/// mask's and address none of this.
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncSlots {
+    /// The slots there are: one for each bit of a byte.
+    pub slots: usize,
+    /// The track slots there are for all contexts together: the render
+    /// thread's, and each recording thread's graphics and async one. A
+    /// context takes its (`ctx+0x12190`) from the word at title+0x75E7EB8
+    /// (0xFFF at first, set at +0x247116E) when it is made (+0x5EB21B0),
+    /// and gets -1 where none is left, with which it reads outside every
+    /// table and texture record there is by this slot (about 460 places in
+    /// 129 functions).
+    pub track_slots: usize,
+    /// `mov byte [mask], 0x3F`.
+    pub mask: Site,
+    /// `lea ecx, [rax - 11]; cmp ecx, -7`, the slot in rax: whether a sync
+    /// point is an async context's (slots 5 to 10), in the two functions
+    /// that tell; and the same for 5 to 12.
+    pub ranges: [Site; 2],
+    pub range_new: &'static [u8],
+    /// `mov ecx, size` before the allocation of the queue's rows, one for
+    /// each slot; a row's size, the rows of the build, and where the queue
+    /// object keeps their address and their count (a dword).
+    pub rows_alloc: Site,
+    pub row: usize,
+    pub rows: usize,
+    pub rows_at: usize,
+    pub count_at: usize,
+    /// The last sync point of each slot from 0 on, a qword each, -1 to
+    /// start with: its offset, its elements, the instructions that address
+    /// it.
+    pub last_sync: usize,
+    pub last_syncs: usize,
+    pub last_sync_sites: u32,
+}
+
 /// The particle manager's three arrays by worker, which lie inside the
 /// object: the object is made longer and the arrays are used at its end.
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +246,7 @@ pub struct Subrender {
     /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
     pub async_compute: Site,
     pub async_queue: AsyncQueue,
+    pub async_slots: AsyncSlots,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
     /// is made; a context without one indexes with -1. The mask is a byte,
@@ -301,6 +344,36 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         construct: CallSite { rva: 0x247_89C8, bytes: [0xE8, 0xA3, 0x1C, 0x00, 0x00] },
         events_at: 0x830,
         event_create: 0x19E_CD00,
+    },
+    async_slots: AsyncSlots {
+        slots: 8,
+        track_slots: 12,
+        mask: Site {
+            rva: 0x247_1140,
+            old: &[0xC6, 0x05, 0xCE, 0x6A, 0x17, 0x05, 0x3F],
+        },
+        ranges: [
+            Site {
+                rva: 0x4DA_D00A,
+                old: &[0x8D, 0x48, 0xF5, 0x83, 0xF9, 0xF9],
+            },
+            Site {
+                rva: 0x4FB_0A5D,
+                old: &[0x8D, 0x48, 0xF5, 0x83, 0xF9, 0xF9],
+            },
+        ],
+        range_new: &[0x8D, 0x48, 0xF3, 0x83, 0xF9, 0xF7],
+        rows_alloc: Site {
+            rva: 0x247_A6E1,
+            old: &[0xB9, 0x60, 0x0C, 0x00, 0x00],
+        },
+        row: 0x210,
+        rows: 6,
+        rows_at: 0x18,
+        count_at: 0x24,
+        last_sync: 0x75D_F050,
+        last_syncs: 11,
+        last_sync_sites: 13,
     },
     built: &[
         // `frame_viewport_ctor_q` on element 4 of a static array of
