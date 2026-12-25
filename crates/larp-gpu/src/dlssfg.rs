@@ -1541,7 +1541,7 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         false
     };
-    if plain {
+    if plain || crate::reflex::pace::pauses() {
         return off(&mut earlier, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };

@@ -58,6 +58,8 @@
 //! where the host device is sure to be there. Under Proton NVAPI is not
 //! loaded at all while the mode stays off; on Windows the driver profile
 //! has loaded it before the device (`crate::nvprofile`).
+//!
+//! While DLSS generates frames the sleep is left out ([`pace`]).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -66,6 +68,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
+
+pub(crate) mod pace;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -397,7 +401,7 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if pace::sleeps(WANTED.load(Relaxed) != Mode::Off as u8) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
