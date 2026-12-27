@@ -76,11 +76,19 @@ foreach ($f in $redist) {
     $src = Join-Path $RedistDir $f.Path
     if (-not (Test-Path -LiteralPath $src)) { $bad += "missing $($f.Path)"; continue }
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $src).Hash.ToLowerInvariant()
-    if ($hash -ne $f.Sha256) { $bad += "$($f.Path) is not $($f.Version) (SHA-256 $hash)" }
+    if ($hash -eq $f.Sha256) { continue }
+    if ($f.SignedBy) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $src
+        if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match "(^|, )O=$([regex]::Escape($f.SignedBy))(,|$)") {
+            Write-Host "$($f.Path): $((Get-Item -LiteralPath $src).VersionInfo.FileVersion), signed by $($f.SignedBy), in place of $($f.Version)"
+            continue
+        }
+    }
+    $bad += "$($f.Path) is not $($f.Version) (SHA-256 $hash)"
 }
 if ($bad.Count) {
     throw ("redistributables in ${RedistDir}:`n  " + ($bad -join "`n  ") +
-        "`nPut the files of dist\redist.psd1 there (same relative paths), or name a folder with -RedistDir.")
+        "`nRun dist\fetch-redist.ps1, put the files of dist\redist.psd1 there by hand (same relative paths), or name a folder with -RedistDir.")
 }
 
 # 2. The build.

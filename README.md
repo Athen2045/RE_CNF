@@ -3,6 +3,13 @@
 A modified version of [CNF](https://git.gtahub.st/recklessfish/CNF-Larp), a compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
+## Status
+
+Development ended in December 2026. The source stays here as it is and still
+builds. For playing, use [Darner](https://git.gtahub.st/TrustNo1/Darner): its
+native renderer draws without a translation layer and runs better than this
+project does.
+
 ## Credits
 
 - **[VIctory](https://git.gtahub.st/github/Marvisak--VIctory)** by Marvisak and its
@@ -26,6 +33,21 @@ Kits, else `dxc` on the path).
 cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
+
+## Packaging
+
+The **Package** workflow (Actions tab, Run workflow) builds the zip a player
+unpacks; the finished run has it as its artifact. A pushed tag `v*` also puts it
+on a draft release. On a PC with Visual Studio's C++ tools, the same zip is made
+in `target\package` by:
+
+```powershell
+dist\fetch-redist.ps1
+dist\pack.ps1 -Zip -NoInstall
+```
+
+Unpack it and follow its `README.txt`: `configure.cmd` once, then `series-x.cmd`
+or `series-s.cmd`. It holds no game files.
 
 ## License
 
