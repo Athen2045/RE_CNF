@@ -26,6 +26,18 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// What the lane that writes a tile's entry chose, for the tile's other lanes. A group is one wave of 32, so
+// they read the lane's register; a groupshared word read back with no barrier need not show them the store.
+// `leader` is the lane that writes; one that is not running (it returned early) gives 0, and a value
+// below 256 makes the store path skip the atlas.
+// Adapted from vodka 0.9.2 (GPL-3.0-or-later), whose fix is after hodenbaer's (their #2460).
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];

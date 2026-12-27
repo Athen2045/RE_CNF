@@ -41,31 +41,9 @@ pub struct ResourceDesc {
 const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
 const SWIZZLED: u32 = 0x100;
-const ROW_MAJOR: u32 = 1;
-const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
-
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
-fn suggested(desc: &ResourceDesc) -> Swizzle {
-    if desc.dimension == TEXTURE_1D {
-        Swizzle::LINEAR
-    } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
-        Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
-        Swizzle::SW_64KB_R_X
-    } else {
-        Swizzle::SW_4KB_S
-    }
-}
 
 /// `(desc, flags, out layout)`; the title passes flags 0 and puts the
 /// result in the description's layout field.
@@ -78,7 +56,7 @@ pub extern "system" fn XGSuggestSwizzleMode(
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
         (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
+            *out = SWIZZLED | Swizzle::suggested(desc.dimension == TEXTURE_1D, desc.flags).0;
             S_OK
         }
         _ => E_INVALIDARG,
@@ -135,18 +113,8 @@ pub extern "system" fn XGCreateTextureComputer(
 }
 
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 => suggested(desc),
-        ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
-    };
+    let dimension = Dimension::of_resource(desc.dimension)?;
+    let swizzle = Swizzle::of_resource(desc.layout, dimension == Dimension::Tex1d, desc.flags)?;
     let texture = Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
@@ -352,7 +320,7 @@ fn copy_args(
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
     let m = l.mips.get(mip as usize)?;
     let bytes = m.width as usize * l.desc.element_bytes as usize;
-    let depths = l.subresource_depth(mip) as usize;
+    let depths = m.depth as usize;
     let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
     Some(CopyArgs {
         layout: l,

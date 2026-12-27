@@ -28,7 +28,12 @@
 //!     memory the card reads in place ([`heap_view_slot`], by offset:
 //!     [`CONSTANTS_IN_HEAP`]) or at the start of a raw view the host made
 //!     for them, and the scalar loads of the console code read raw bytes
-//!     there.
+//!     there. The constant views a stage reads most are bound directly
+//!     besides: root CBVs `b<`[`DIRECT_CBVS`]` + k>` in [`ROOT_CBV_SPACE`]
+//!     ([`HostShader::direct_cbvs`], with [`USER_CBV_ROWS`]), which its
+//!     scalar loads read. The lists still name them. NVIDIA cards read a
+//!     constant buffer several times faster than raw bytes.
+//!     `LARP_DIRECT_CONSTANTS=0` turns that off (diagnostics).
 //!   - A sampler descriptor through a table, and any descriptor through the
 //!     heap itself (root types `ResourceHeap`, `SamplerHeap`: an index the
 //!     program computes), is at the index the console address gives: the
@@ -119,15 +124,21 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
+pub use sampler::StaticSampler;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DIRECT_CBVS, DIRECT_CBVS_MOST,
+    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_CBV_ROWS, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+
+// The host's zero in user-data rows on NVIDIA (larpcity/larp 038c34e).
+pub use lower::{host_nvidia, set_host_nvidia};
+pub use shader::USER_ZERO;
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -184,7 +195,10 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 128 the same for a buffer it can change,
+///   where nothing between the two reads may write or wait, 256 a barrier
+///   another one already covers, 512 what a loop works out alike every
+///   time, once ahead of it, 1024 neighbouring reads of a buffer as one.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -243,6 +257,11 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// The tables' constant views the shader reads as root CBVs, k at
+    /// `b<`[`DIRECT_CBVS`]` + k>` in [`ROOT_CBV_SPACE`]: root parameter of the
+    /// table, entry in it. The host binds each at the 256 bytes its constants
+    /// begin in and gives the rows past them in [`USER_CBV_ROWS`].
+    pub direct_cbvs: Vec<(u8, u32)>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -306,6 +325,27 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// The most dwords of a root signature the stage's bindings take
+    /// (D3D12 allows 64 for all stages together).
+    pub fn root_dwords(&self) -> u32 {
+        root_dwords(
+            self.user_data_dwords(),
+            &self.root_srvs,
+            self.root_cbvs.len() + self.root_uavs.len() + self.direct_cbvs.len(),
+        )
+    }
+}
+
+/// [`HostShader::root_dwords`]: `user` dwords of user data, the root SRVs
+/// (the table lists are a table, one dword; the others root views, two) and
+/// `views` other root views (two each).
+fn root_dwords(user: u32, srvs: &[u8], views: usize) -> u32 {
+    let srvs: u32 = srvs
+        .iter()
+        .map(|&s| if s == SLOT_TABLES { 1 } else { 2 })
+        .sum();
+    user + srvs + 2 * views as u32
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -337,6 +377,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     translate_built(&c, &native, &p)
+}
+
+/// [`translate`] with every table's constants read through the lists and none
+/// bound directly ([`HostShader::direct_cbvs`]): the interface the hand-written
+/// replacements of `shaders/replace` are made for.
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    constants_in_lists(|| translate(container))
+}
+
+/// Runs `f` with the constants of the programs it emits read as
+/// [`translate_with_lists`] has them.
+pub fn constants_in_lists<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_direct_most(0, f)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -380,6 +433,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        direct_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -623,12 +677,10 @@ fn emit_forms(
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
+        for (p, st, io, res) in forms.iter().flatten() {
+            let again = emit_program(c, native, p, st, io, res);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
         // exact first: each host wave on its own where that is exact (the idiom, every
@@ -687,12 +739,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
@@ -994,6 +1044,7 @@ fn emit_program(
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        direct_cbvs: l.direct_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),

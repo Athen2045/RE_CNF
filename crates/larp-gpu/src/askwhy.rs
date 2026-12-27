@@ -27,8 +27,6 @@
 //! Outside diagnostics builds only [`Who`] and a zero-sized [`Ask`] exist,
 //! so that the callers need no conditions.
 
-#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-
 /// Who scheduled a refresh of a host copy.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]

@@ -317,12 +317,14 @@ fn legacy_state(state: u32) -> u32 {
 
 fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Relaxed) + 1;
+    if crate::dlss::say_failure(n) {
         tracing::error!(
             what,
             result,
-            "FSR: a call failed; the title's upscaled picture is not written (said once; counted)"
+            failures = n,
+            "FSR: a call failed; the title's upscaled picture is not written (said at the 1st, 10th, 100th… failure)"
         );
     }
 }

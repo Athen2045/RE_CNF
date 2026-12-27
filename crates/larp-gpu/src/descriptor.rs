@@ -314,6 +314,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        crate::draw::ahead::gone(self);
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
     }
@@ -659,6 +660,21 @@ fn shape_number(shape: Shape) -> Option<u32> {
 #[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The two record words as one key: the generation above, `i` below.
+fn record_key(i: u32, generation: u32) -> u64 {
+    u64::from(generation) << 32 | u64::from(i)
+}
+
+/// The view the key of two record words names ([`record_key`], [`view_at`]).
+fn view_of_key(key: u64) -> Option<View> {
+    view_at(key as u32, (key >> 32) as u32)
+}
+
+/// The address a placed view's description names (words 10 and 11).
+pub(crate) fn named_address(desc: &[u32; 16]) -> u64 {
+    u64::from(desc[10]) | u64::from(desc[11]) << 32
+}
+
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
     [payload as u32, kind << KIND_SHIFT | (payload >> 32) as u32]
@@ -701,10 +717,7 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    (
-        (unordered, *resource, rest),
-        u64::from(desc[10]) | u64::from(desc[11]) << 32,
-    )
+    ((unordered, *resource, rest), named_address(desc))
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -757,8 +770,8 @@ impl Views {
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
-    fn entry(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
+    fn entry(&mut self, view: &View) -> [u32; 2] {
+        let i = match self.index.get(view) {
             Some(&i) => i,
             None => {
                 let i = match self.free.pop() {
@@ -774,7 +787,7 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                self.index.insert(view, i);
+                self.index.insert(view.clone(), i);
                 i
             }
         };
@@ -784,8 +797,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -1035,7 +1048,7 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
-    let [i, generation] = words_for(view);
+    let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
     true
 }
@@ -1522,7 +1535,7 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
-        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+        if crate::mips::is_handle(named_address(&desc)) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
@@ -1563,13 +1576,12 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
-        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+        crate::texevents::slot_writing(handle, record_key(i, generation));
         write_words(handle, i, generation, Some(carried));
     });
     crate::texevents::slot_written(handle);
@@ -1622,9 +1634,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     mirror(handle, host::By::Write);
 }

@@ -5,6 +5,12 @@
 //! (activate, process, reset, deactivate) and dequeues one result per
 //! command. We decode each command when it is queued, so its result is ready
 //! at once; the order of results is the order of commands.
+//!
+//! The title queues them on its mixer thread, which must not wait: memory of
+//! more than 16 KB comes from the process heap under a lock that every thread
+//! takes, and the mixer was found waiting for it in runs 46 to 48
+//! (2026-12-23), most of all for a packet's samples. So their room is kept,
+//! and so are the decoders of streams that ended.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -12,11 +18,13 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
+use super::mixer;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -132,6 +140,10 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    /// Decoders of streams that ended, reset, for streams to come.
+    spare: Vec<OpusDecoder>,
+    /// Room for the longest packet, of two channels.
+    pcm: Vec<f32>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -200,6 +212,8 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            spare: Vec::with_capacity(streams),
+            pcm: vec![0.0; MAX_FRAMES * 2],
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -263,7 +277,13 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State {
+        streams,
+        spare,
+        pcm,
+        ..
+    } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -272,7 +292,7 @@ pub extern "system" fn XApuEnqueueCommand(
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
             } else {
-                match OpusDecoder::new(48_000, channels as usize) {
+                match decoder_of(channels as usize, spare) {
                     Ok(d) if (1..=2).contains(&channels) => {
                         *decoder = Some(d);
                         S_OK
@@ -284,7 +304,14 @@ pub extern "system" fn XApuEnqueueCommand(
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => {
+            // (One reset is as one made new.)
+            if let Some(mut d) = decoder.take()
+                && d.reset_state().is_ok()
+            {
+                spare.push(d);
+            }
+        }
         RESET => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
@@ -295,7 +322,11 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => {
+                    let began = Instant::now();
+                    process(d, pcm, connection.options, &command, &mut result);
+                    mixer::OPUS.did(began);
+                }
                 None => {
                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
                     result.error = INVALID_STREAM;
@@ -318,9 +349,23 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+/// A decoder of `channels` at 48 kHz: one of `spare`, or a new one.
+fn decoder_of(channels: usize, spare: &mut Vec<OpusDecoder>) -> opus_pure::Result<OpusDecoder> {
+    match spare.iter().position(|d| d.channels() == channels) {
+        Some(i) => Ok(spare.swap_remove(i)),
+        None => OpusDecoder::new(48_000, channels),
+    }
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(
+    decoder: &mut OpusDecoder,
+    pcm: &mut [f32],
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -333,8 +378,8 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let pcm = &mut pcm[..MAX_FRAMES * channels];
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(e) => {
             odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));

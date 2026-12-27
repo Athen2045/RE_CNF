@@ -20,6 +20,9 @@
 // Departures from the console code: the include's (the t range, the stop counting candidates where the
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
+// Changed since: the tile's decisions are made from both of its waves (shadow_tile, shadow_tile_any), and the
+// tile's flag texel is written once, at the end, by the lane that writes the tile, not cleared at the start
+// while the other wave may still read last frame's.
 static uint _15973;
 
 ByteAddressBuffer _54 : register(t252, space1);
@@ -52,6 +55,54 @@ uint spvPackHalf2x16(float2 value)
 float2 spvUnpackHalf2x16(uint value)
 {
     return f16tof32(uint2(value & 0xffff, value >> 16));
+}
+
+// A tile is 8x8 pixels, 64 threads, two waves of 32. The console code decides for the tile from both halves
+// (one wave of 64 there); the translation's wave operations see one half. Each half's numbers are joined
+// here, so both decide the same. Adapted from vodka 0.9.2 (GPL-3.0-or-later), whose fix is after
+// hodenbaer's (their #2460).
+struct ShadowTile
+{
+    uint2 visibility; // least and most
+    uint2 rayClass;   // least and most
+    float2 moments;   // sums of the value and of its square
+    float nearest;
+};
+groupshared ShadowTile shadowHalves[2];
+groupshared uint shadowVotes[2];
+
+ShadowTile shadow_tile(uint half_, uint visibility, uint rayClass, float value, float squared, float distance_)
+{
+    ShadowTile part;
+    part.visibility = uint2(WaveActiveMin(visibility), WaveActiveMax(visibility));
+    part.rayClass = uint2(WaveActiveMin(rayClass), WaveActiveMax(rayClass));
+    part.moments = WaveActiveSum(float2(value, squared));
+    part.nearest = WaveActiveMin(distance_);
+    if (WaveIsFirstLane())
+    {
+        shadowHalves[half_] = part;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    ShadowTile a = shadowHalves[0];
+    ShadowTile b = shadowHalves[1];
+    ShadowTile tile;
+    tile.visibility = uint2(min(a.visibility.x, b.visibility.x), max(a.visibility.y, b.visibility.y));
+    tile.rayClass = uint2(min(a.rayClass.x, b.rayClass.x), max(a.rayClass.y, b.rayClass.y));
+    tile.moments = a.moments + b.moments;
+    tile.nearest = min(a.nearest, b.nearest);
+    return tile;
+}
+
+// Whether `condition` holds for any thread of the tile.
+bool shadow_tile_any(uint half_, bool condition)
+{
+    bool vote = WaveActiveAnyTrue(condition);
+    if (WaveIsFirstLane())
+    {
+        shadowVotes[half_] = vote ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return (shadowVotes[0] | shadowVotes[1]) != 0u;
 }
 
 void comp_main()
@@ -101,7 +152,6 @@ void comp_main()
         uint _315 = WaveReadLaneFirst(asuint(_276.x));
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = 0.0f.xxxx;
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;
@@ -3478,16 +3528,12 @@ void comp_main()
         {
             _13667 = (asuint(table_cbv(asuint(asfloat(_54.Load<uint>((min((((_119 + 5824u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 13u)).y != 0u) ? 4294967295u : 0u;
         }
-        uint4 _13674 = WaveActiveBallot(4294967295u == _13667);
-        uint _13675 = _13674.x;
         bool _13676 = _150 >= 32u;
-        bool _13684 = uint((countbits(_13676 ? 0u : _13675) + countbits(_13676 ? _13675 : 0u)) != 0u) != 0u;
+        bool _13684 = shadow_tile_any(_150 >> 5u, 4294967295u == _13667);
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), 999999u);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), 999999u);
         uint _13703 = (_13636 >> 21u) & 1u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(_13684 ? 2u : 0u).x;
         uint _13721 = (asuint(asfloat(heap_srv_raw(_13690).Load<uint>(shifted(_13690, (min((_219 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_13697)[uint2(_274, _275)].xxxx.x)) | (_315 & 16u)).x;
         uint _13733 = _13684 ? 0u : 1065353216u;
         uint _13737 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _13741 = WaveGetLaneIndex() & 4294967292u;
@@ -3906,36 +3952,22 @@ void comp_main()
         }
         float _14769 = asfloat(_14768);
         precise float _14770 = 255.0f * _14769;
-        uint4 _14775 = WaveActiveBallot(true);
-        uint _14776 = _14775.x;
-        uint _14777 = _13676 ? 0u : _14776;
-        uint _14778 = _13676 ? _14776 : 0u;
-        uint _14780 = firstbitlow(_14778);
         precise float _14786 = _14769 * _14769;
         precise float _14789 = 0.5f + _14770;
         uint _14790 = uint(_14789);
-        uint _14791 = ((_14777 != 0u) ? firstbitlow(_14777) : ((_14778 == 0u) ? _14780 : (_14780 + 32u))) & 31u;
-        uint _14792 = WaveReadLaneAt(_14790, _14791);
-        uint4 _14795 = WaveActiveBallot(!(_14792 == _14790));
-        uint _14796 = _14795.x;
-        uint _14803 = ((countbits(_13676 ? 0u : _14796) + countbits(_13676 ? _14796 : 0u)) != 0u) ? 0u : 1u;
-        bool _14804 = _14803 != 0u;
-        uint _14805 = WaveReadLaneAt(_14767, _14791);
-        bool _14806 = _14805 == _14767;
-        uint4 _14808 = WaveActiveBallot(!_14806);
-        uint _14809 = _14808.x;
-        bool _14818 = (((countbits(_13676 ? 0u : _14809) + countbits(_13676 ? _14809 : 0u)) != 0u) ? 0u : 1u) != 0u;
-        uint _14819 = WaveActiveMin(_14767);
-        float _14820 = WaveActiveSum(_14769);
-        float _14821 = WaveActiveSum((_14769 == 0.0f) ? 0.0f : _14786);
         precise float _14822 = 1.0f / _13642;
         precise float _14827 = _13625 * _14822;
-        float _14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        float tileDistance = (asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        ShadowTile tile = shadow_tile(_150 >> 5u, _14790, _14767, _14769, (_14769 == 0.0f) ? 0.0f : _14786, tileDistance);
+        bool _14804 = tile.visibility.x == tile.visibility.y;
+        bool _14818 = tile.rayClass.x == tile.rayClass.y;
+        uint _14819 = tile.rayClass.x;
+        float _14820 = tile.moments.x;
+        float _14821 = tile.moments.y;
+        float _14836 = tile.nearest;
         uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
         float _14843 = asfloat(_14842);
-        uint4 _14849 = WaveActiveBallot((_14803 == 0u) && (4.0f < float(uint(_14843))));
-        uint _14850 = _14849.x;
-        bool _14858 = uint((countbits(_13676 ? 0u : _14850) + countbits(_13676 ? _14850 : 0u)) != 0u) != 0u;
+        bool _14858 = !_14804 && (4.0f < float(uint(_14843)));
         precise float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
         float _14874 = asfloat(_13684 ? asuint((((1069547520u | _14842) & 2147483647u) == 0u) ? asfloat(1069547520u & _14842) : max(1.5f, _14843)) : _14842);
         precise float _14875 = _14873 * _14874;
@@ -3943,10 +3975,11 @@ void comp_main()
         float _14882 = asfloat(_14881);
         float _14883 = min(_14882, 0.0f);
         uint _14893 = WaveReadLaneFirst(uint(((_14881 & 2147483647u) > 2139095040u) ? min(_14883, 64.0f) : max(_14883, min(max(_14882, 0.0f), 64.0f))));
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = asfloat(_14893).xxxx;
         GroupMemoryBarrierWithGroupSync();
         if (0u == ((_115 << 3u) + _110))
         {
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = asfloat(_14893).xxxx;
+            uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);
             uint _14910 = min((((_116 + 384u) >> 5u) << 2u), 2147483584u);
             precise float _14911 = 0.015625f * _14820;
             float _14914 = (_14820 == 0.0f) ? 0.0f : _14911;
@@ -4043,13 +4076,11 @@ void comp_main()
                         uint4 _15054 = WaveActiveBallot(true);
                         uint _15055 = _15054.x;
                         uint _15067 = min(asuint(asfloat(_54.Load<uint>((min((((_116 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
-                        uint _15073 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), 999999u);
-                        float4 _15085 = heap_rwtex2d_float(_15073)[uint2(_274, _275)].xxxx;
                         uint _15094 = min(((WaveReadLaneFirst(_15053) + (countbits((_13676 ? _15055 : 0u) & _14975) + countbits((_13676 ? 0u : _15055) & _14955))) * 12u), 2147483584u) >> 2u;
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, _15094 * 4 + 0), (_14948 | _14949) | _14947);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 1u) * 4 + 0), _14941);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 2u) * 4 + 0), 0u);
-                        heap_rwtex2d_float(_15073)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(_15085.x)) | 1u).x;
+                        tileFlags |= 1u;
                     }
                     _15965 = _15012;
                 }
@@ -4062,6 +4093,7 @@ void comp_main()
             bool _15143 = 4294967295u != _15104;
             uint _15144 = 256u + _15104;
             uint _15146 = _15143 ? _15144 : _14790;
+            heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);
             _79[1024u] = _15146;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = asfloat(_15146).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = asfloat(_15143 ? _15144 : _14767).xxxx;

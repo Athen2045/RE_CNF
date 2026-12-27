@@ -1,7 +1,9 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
-//! line ([`report`]). Nothing otherwise.
+//! line ([`report`]). Nothing otherwise. The same switch says the
+//! descriptor tables' counts (`crate::tablefill`) and the heap view pass's
+//! lines (`crate::host`) at info.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -330,7 +332,10 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = times()
+        && PROBES
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(PROBE_EVERY);
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -923,6 +928,7 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     crate::framewaits::report(frames);
+    crate::submitzones::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {

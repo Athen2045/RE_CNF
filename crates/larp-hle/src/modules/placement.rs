@@ -10,7 +10,17 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
+//! - `free`, the default: nothing is bound and no mask is passed on; the
+//!   host's scheduler places every thread on all the process's processors.
+//!   (`fast` was the default until 2026-12-09. Its hard bind put the
+//!   title's main, render and job threads on 8 of a 24-core host's
+//!   processors; the title's job workers spin while they wait, as they may
+//!   on the console where each has a core of its own, and when they all
+//!   spun they took every bound processor from the thread they waited for:
+//!   ~2.5 s freezes, 0.83 a minute of play. `free` took those to 0.04 a
+//!   minute at the same median frame time; per-thread processor times of
+//!   the freeze frames, `larp_gpu::bigframe`, build b99f876b.)
+//! - `fast`: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
@@ -49,7 +59,6 @@
 //!   recording thread's core busy for 76 to 84% of its running time, kernel
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
-//! - `free`: nothing is bound and no mask is passed on.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -211,15 +220,15 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
+            Ok("fast") => Mode::Fast,
+            Ok("free") | Err(_) => Mode::Free,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
+                tracing::warn!("thread placement: LARP_CORES={other} is none of free, fast and title; free is used");
+                Mode::Free
             }
         };
         if mode == Mode::Free {
-            tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
+            tracing::info!("thread placement: free (LARP_CORES); nothing is bound");
         }
         mode
     })

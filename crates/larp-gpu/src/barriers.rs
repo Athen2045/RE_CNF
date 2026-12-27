@@ -88,6 +88,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod compute;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -367,6 +369,10 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) if on_compute(&list7) => {
+            let barriers: Vec<Texture> = barriers.iter().map(compute::texture).collect();
+            record(&list7, &[], &barriers);
+        }
         Ok(list7) => record(&list7, &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
@@ -962,9 +968,18 @@ impl Wait {
     }
 }
 
+/// Whether `list7`, a list of the layer's own, is of the compute type
+/// (`compute`).
+fn on_compute(list7: &ID3D12GraphicsCommandList7) -> bool {
+    crate::queues::async_compute()
+        // SAFETY: a plain query of a live list.
+        && unsafe { list7.GetType() } == crate::queues::compute_type()
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    list.noted_direct();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -978,7 +993,26 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    let global = wait.global();
+    let global = if list.compute {
+        compute::global(&global)
+    } else {
+        global
+    };
+    record(&list.list7, &[global], &[]);
+}
+
+/// Between two runs of copies on one copy-queue list (`crate::host`
+/// `Host::copy_send`): what the copies before wrote is written before any
+/// copy after writes (copies of one list are otherwise unordered).
+const COPY_AFTER_COPY: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+};
+
+/// [`COPY_AFTER_COPY`] into `list7`, a copy-queue list.
+pub(crate) fn copies_ordered(list7: &ID3D12GraphicsCommandList7) {
+    record(list7, &[COPY_AFTER_COPY], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1024,6 +1058,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if list.compute {
+            // (Before the list is told: a texture is then in the layout
+            // recorded.)
+            read.kept.iter_mut().for_each(|g| *g = compute::global(g));
+            read.textures.iter_mut().for_each(|t| *t = compute::texture(t));
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1048,6 +1088,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            list.noted_direct();
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
@@ -1088,6 +1129,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.noted_direct();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);

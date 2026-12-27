@@ -215,40 +215,103 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 }
 
 /// The budget of the block the title's back buffers are carved from, sized
-/// for this run's output where it is not 4K. `tex_backbuffers_create_q`
+/// for this run's output. `tex_backbuffers_create_q`
 /// (title+0x247AD10; once, from the render thread's device init) hands a
 /// budget by console class to an allocation hook, which takes one block of
 /// that size and carves every back buffer from it; the title then breaks
 /// unless under 2 MiB of the block is left. So the budget is the use
 /// rounded up to 2 MiB, not a most, and the stock Series X one (two 4K
-/// buffers) starts at no other output.
+/// buffers) starts at no other output. Nor does the stock Series S one at
+/// 4K: its 82 MiB is two 1080p buffers and the 4K UI plane, and two 4K
+/// buffers with the plane off (below) leave 18 MiB of it, so a Series S run
+/// at 4K stopped with int3 at title+0x247AF2D (the check after the carve;
+/// also two entries in the reference build's crashes.log). Each console
+/// class's budget is patched where its stock value is not the use.
 ///
-/// The use here: two back buffers of the output's size and two of the UI
-/// plane's, which `larp_hle::settings` `ui_layout` turns on at 4K for every
-/// other output; each is this layer's own footprint of an RGBA8 target
-/// (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
-/// 1920x1080 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720
-/// 0x4800000. Patched now where the run's size is known (the environment),
-/// else at the title's first settings apply, which names it and comes
-/// before the device is made.
+/// The use here: two back buffers of the output's size and, at any output
+/// but 4K, two of the UI plane's, which `larp_hle::settings` `ui_layout`
+/// turns on at 4K for every other output and off at 4K; each is this
+/// layer's own footprint of an RGBA8 target (`larp_gpu` `resource.rs`
+/// `footprint`: 64 KiB tiles of 128x128). 3840x2160 0x4000000 (Series X's
+/// stock), 1920x1080 0x5200000 (Series S's), 2560x1440 0x5E00000, 1664x936
+/// 0x4E00000, 1280x720 0x4800000. Patched now where the run's size is
+/// known (the environment), else at the title's first settings apply,
+/// which names it and comes before the device is made.
 // shortcut: two buffers a set (the title makes three with triple buffering
 // on) of four bytes a pixel, at the size asked for (the title takes the
 // nearest of its listed modes).
 fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     let sites = c.backbuffer_budget;
+    let native = c.native_output;
     if let Some((w, h)) = larp_hle::settings::output_size() {
+        native_output(&native, base, w, h);
         patch_backbuffer_budget(&sites, base, w, h);
     }
-    larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
+    larp_hle::settings::on_output(move |w, h| {
+        native_output(&native, base, w, h);
+        patch_backbuffer_budget(&sites, base, w, h);
+    });
 }
 
-/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
+/// Gives the title a display mode of `w` x `h` in place of its 3840x2160 one
+/// where that is a size it has none for (1920x1200): it takes the mode of
+/// the output's size from a fixed list, and the nearest where the list has
+/// none. Once a run, before its device is made.
+///
+/// From larp-more-better 0.8.1 `ultrawide_output` (GPL-3.0-or-later); the
+/// settings its code cave writes are `larp_hle::settings` `ui_layout`'s.
+fn native_output(n: &larp_game::hooks::NativeOutput, base: usize, w: u32, h: u32) {
+    if (w, h) != (1920, 1200)
+        || larp_hle::modules::d3d12x::NATIVE_OUTPUT
+            .set((w, h))
+            .is_err()
+    {
+        return;
+    }
+    let mode = base + n.mode.0;
+    // SAFETY: the table is for this exact image, mapped at `base`; a read.
+    let stock = unsafe { (mode as *const [u8; 16]).read_unaligned() };
+    if blake3::hash(&stock).to_hex().as_str() != n.mode.1 {
+        tracing::warn!(
+            "hook: display mode at title+{:#x} is not the known one: no {w}x{h} mode",
+            n.mode.0
+        );
+        return;
+    }
+    let mut new = stock;
+    new[..4].copy_from_slice(&w.to_le_bytes());
+    new[4..8].copy_from_slice(&h.to_le_bytes());
+    // SAFETY: as above; both compare the stock bytes before the write, and
+    // the device's creation, which reads them, has not run yet.
+    let made = unsafe {
+        larp_loader::patch(
+            base + n.scale.0,
+            &n.scale.1.to_le_bytes(),
+            &1.0f32.to_le_bytes(),
+        )
+        .and_then(|()| larp_loader::patch(mode, &stock, &new))
+    };
+    match made {
+        Ok(()) => println!(
+            "resolution     a display mode of {w}x{h} in place of the title's 3840x2160 (experimental)"
+        ),
+        Err(e) => tracing::warn!("hook: no {w}x{h} display mode: {e}"),
+    }
+}
+
+/// The budget for a `w` x `h` output, or `None` for no size.
 fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
-    if (w, h) == (3840, 2160) || w == 0 || h == 0 {
+    if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+    // The UI plane is off at 4K (`ui_layout`), on at 4K for every other output.
+    let plane = if (w, h) == (3840, 2160) {
+        0
+    } else {
+        2 * surface(3840, 2160)
+    };
+    u32::try_from((plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
@@ -259,7 +322,7 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
         return;
     }
     let mut patched = 0;
-    for &(rva, opcode, stock) in sites {
+    for &(rva, opcode, stock) in sites.iter().filter(|&&(_, _, stock)| stock != size) {
         let code = |n: u32| {
             let mut code = [opcode; 5];
             code[1..].copy_from_slice(&n.to_le_bytes());
@@ -273,7 +336,34 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    let plane = if (w, h) == (3840, 2160) {
+        "no UI plane"
+    } else {
+        "the UI plane at 4K"
+    };
+    tracing::info!(
+        "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output ({plane}), {patched} of 2 budgets patched (the others are stock)"
+    );
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use super::backbuffer_budget_for;
+
+    #[test]
+    fn budgets_are_the_stock_ones_where_the_console_runs_them() {
+        // Series X at 4K (no UI plane) and Series S at 1080p (the plane at 4K).
+        assert_eq!(backbuffer_budget_for(3840, 2160), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x0520_0000));
+    }
+
+    #[test]
+    fn other_outputs_add_the_ui_plane() {
+        assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 1080), None);
+    }
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -471,7 +561,6 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
                  streamed chunk is final (streamed chunks)",
                 f.rva
             );
-            return;
         }
     }
 }
@@ -1714,6 +1803,86 @@ fn tint_lookup_code(t: &larp_game::hooks::TintLookup, base: usize) -> (Vec<u8>, 
     (cave, step)
 }
 
+/// `slot_ensure` as it was, and the title's lock functions and the range
+/// allocator's lock token as addresses: enter, leave, token
+/// (`larp_game::hooks::RangeAllocator`).
+static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
+static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// In place of `slot_ensure(owner, size, slot)`: the function, with the
+/// range allocator's lock held from its unlocked size check to its last
+/// allocation, so two workers cannot both allocate a slot's live node. The
+/// lock is the title's own and recursive: the frees and allocations inside
+/// take it again as they did.
+extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
+    let [lock_fn, unlock_fn, lock] = [0, 1, 2].map(|i| RANGE_LOCK[i].load(Ordering::Acquire));
+    // SAFETY: the title's function as it was and its lock functions, whose
+    // addresses were stored before the detour was placed; the arguments
+    // reach the function as its caller set them.
+    let (original, enter, leave) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(u64, u64, u64) -> u64>(
+                SLOT_ENSURE.load(Ordering::Acquire),
+            ),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(unlock_fn),
+        )
+    };
+    enter(lock);
+    let result = original(owner, size, slot);
+    leave(lock);
+    result
+}
+
+/// `LARP_RANGE_LOCK=0`: the range allocator's `slot_ensure` is left as the
+/// title has it.
+fn range_lock_on() -> bool {
+    std::env::var("LARP_RANGE_LOCK").map_or(true, |v| v.trim() != "0")
+}
+
+/// Detours the title's `slot_ensure` in the image at `base` to run under
+/// its range allocator's lock, if it is a build we have the offsets for
+/// (`larp_game::hooks::RangeAllocator`). Without it two workers can link
+/// one node twice, and the title hangs minutes to hours into play at a busy
+/// place and ends at its watchdog (`+0x2215C35`). Ported from
+/// iceboerg00/larp-amd `13750be` (VIctory pull request 466 via larp-linux,
+/// GPL-3.0-or-later). Call before the title runs.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "its race can hang the title";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    if !range_lock_on() {
+        tracing::info!("hook: range allocator left as the title has it (LARP_RANGE_LOCK=0)");
+        return;
+    }
+    for (i, rva) in [r.lock_fn, r.unlock_fn, r.lock].into_iter().enumerate() {
+        RANGE_LOCK[i].store(base + rva, Ordering::Release);
+    }
+    let f = r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; `detour` compares the entry's bytes; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensuring as *const () as usize,
+            &SLOT_ENSURE,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: range allocator's slot_ensure at title+{:#x} runs under its lock",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+}
+
 /// `LARP_TINT_EXIT=0`: the tint lookup is left as the title has it.
 fn tint_exit_on() -> bool {
     std::env::var("LARP_TINT_EXIT").map_or(true, |v| v.trim() != "0")
@@ -1972,6 +2141,61 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+}
+
+/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// option asked for, in the image at `base`, if it is a build we have them
+/// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
+/// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
+/// its per-frame consumer divides by it, so either would leave the setting
+/// ignored (or the distances infinite) for the rest of the session (seen
+/// about 40 s into a run). The check runs inside the settings manager
+/// update's condition, which the title asks every frame in the world; when
+/// that is not hooked, a thread every half second instead. Call before the
+/// title runs, after [`settings`]. Ported from larpcity/larp 58a733c
+/// (2026-12-08, GPL-3.0-or-later).
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        return;
+    }
+    tracing::info!(
+        "settings: the update's condition is not watched: object detail distance held by a thread"
+    );
+    let started = std::thread::Builder::new()
+        .name("larp-lod".to_owned())
+        .spawn(|| {
+            loop {
+                larp_hle::settings::lod_scale_once();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    if let Err(error) = started {
+        tracing::warn!(
+            "settings: object detail distance is not held, its thread did not start: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lod_scale_tests {
+    /// The two globals of build b99f876b: the scale the LOD start-up resets
+    /// and the metres the apply makes of it.
+    #[test]
+    fn the_globals_are_where_the_title_keeps_them() {
+        let r = larp_game::hooks::hooks(
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+        )
+        .and_then(|h| h.lod_scale)
+        .expect("the build's entry");
+        assert_eq!(r.scale, 0x0a15_e200);
+        assert_eq!(r.metres, 0x06b5_20b0);
+    }
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

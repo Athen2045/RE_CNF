@@ -73,6 +73,17 @@ pub(crate) struct HeapProperties {
     visible_nodes: u32,
 }
 
+impl HeapProperties {
+    /// The default heap type on the one node.
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeapDesc {
@@ -99,6 +110,12 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    /// A description as the title's words.
+    fn from_words(desc: &[u32; 14]) -> Self {
+        // SAFETY: 56 bytes in the description's layout.
+        unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() }
+    }
+
     /// Diagnostics: width, height, depth or slices, levels and format.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn brief(&self) -> (u64, u32, u32, u32, u32) {
@@ -108,8 +125,7 @@ impl ResourceDesc {
     /// Diagnostics: [`ResourceDesc::brief`] of a description as words.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn brief_of(desc: &[u32; 14]) -> (u64, u32, u32, u32, u32) {
-        // SAFETY: 56 bytes in the description's layout.
-        unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() }.brief()
+        ResourceDesc::from_words(desc).brief()
     }
 
     /// The bind flags (target 0x1, depth 0x2, unordered access 0x4).
@@ -161,25 +177,8 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
-    const TEXTURE_1D: u32 = 2;
-    const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        TEXTURE_2D => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
-        0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
-        0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
-        0 => Swizzle::SW_4KB_S,
-        1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
-    };
+    let dimension = Dimension::of_resource(desc.dimension)?;
+    let swizzle = Swizzle::of_resource(desc.layout, dimension == Dimension::Tex1d, desc.flags)?;
     texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
@@ -193,6 +192,22 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// Bytes and alignment a texture of layout `t` takes. As the console: the
+/// layout's own alignment unless more is asked (4 KiB for 4 KiB modes,
+/// where PC says 64 KiB). The title keeps these sizes in its texture
+/// tables, and its streaming asserts when they disagree with the streamed
+/// layout.
+fn laid_out(desc: &ResourceDesc, t: &texture::Texture) -> Option<AllocationInfo> {
+    let alignment = desc.alignment.max(t.alignment);
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some(AllocationInfo {
+        size: t.size.checked_next_multiple_of(alignment)?,
+        alignment,
+    })
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -201,18 +216,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if desc.dimension != BUFFER
         && let Some(t) = texture_layout(desc)
     {
-        // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB).
-        // The title keeps these sizes in its texture tables, and its streaming
-        // asserts when they disagree with the streamed layout.
-        let alignment = desc.alignment.max(t.alignment);
-        if !alignment.is_power_of_two() {
-            return None;
-        }
-        return Some(AllocationInfo {
-            size: t.size.checked_next_multiple_of(alignment)?,
-            alignment,
-        });
+        return laid_out(desc, &t);
     }
     let bytes = if desc.dimension == BUFFER {
         desc.width
@@ -484,30 +488,35 @@ fn twin_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
-    // the out pointer is ours.
-    let made = unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
+    // `refused`: said where the host makes none; `called`: its name.
+    let make = |d: &ResourceDesc, refused: &str, called: &str| {
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: the description has the host layout, as in `host_texture`;
+        // the out pointer is ours.
+        let made = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                std::ptr::from_ref(d).cast(),
+                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                None,
+                &mut texture,
+            )
+        };
+        if let Err(e) = made {
+            tracing::warn!(error = %e, desc = ?d, "{refused}");
+        }
+        let texture = texture?;
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+        crate::host::name(&texture, || {
+            format!("{called} {}x{} f{}", d.width, d.height, d.format)
+        });
+        Some(texture)
     };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
-    }
-    let Some(texture) = texture else {
+    let Some(texture) = make(&d, "no colour twin for a depth texture", "depth twin") else {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::host::name(&texture, || {
-        format!("depth twin {}x{} f{}", d.width, d.height, d.format)
-    });
     crate::host::note_texture("depth twin", &texture);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
@@ -547,28 +556,8 @@ fn twin_texture(
         } else {
             39
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
+        make(&d, "no twin for a depth plane", "depth plane twin")
+            .map(|texture| std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)))
     } else {
         None
     };
@@ -1135,7 +1124,6 @@ pub(crate) struct HostTexture {
     flags: u32,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     filled: bool,
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
@@ -1299,14 +1287,8 @@ fn evented_from_creation(this: This, kind: Creation) {
         return;
     }
     let address = r.data() as u64;
-    let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed {
+    let size = title_bytes(&r.desc);
+    for p in placed_at(address) {
         let p = p as This;
         if !within(p, size) {
             continue;
@@ -1316,6 +1298,12 @@ fn evented_from_creation(this: This, kind: Creation) {
             crate::texevents::object_made(p, &host);
         }
     }
+}
+
+/// The bytes of title memory a resource takes; 0 for a description without
+/// a size.
+fn title_bytes(desc: &ResourceDesc) -> u64 {
+    footprint(desc).map_or(0, |f| f.size)
 }
 
 /// Whether placed texture `placed` lies within `size` bytes of its start.
@@ -1429,8 +1417,7 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
-    // SAFETY: 56 bytes in the description's layout.
-    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let read = ResourceDesc::from_words(desc);
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1692,6 +1679,17 @@ pub(crate) struct Census {
     pub(crate) pool_all: Vec<(usize, usize, u64, usize)>,
 }
 
+/// The index in [`KINDS`] of a texture with the bind flags `flags`.
+#[cfg(feature = "diagnostics")]
+fn kind_of(flags: u32) -> usize {
+    match flags {
+        f if f & 2 != 0 => 0,
+        f if f & 1 != 0 => 1,
+        f if f & 4 != 0 => 2,
+        _ => 3,
+    }
+}
+
 /// For the memory lines: the title textures alive and their host copies
 /// ([`Census`]), in one walk of the table.
 #[cfg(feature = "diagnostics")]
@@ -1714,6 +1712,11 @@ pub(crate) fn census() -> Census {
     // Asked before the table is locked: no lock of the reservations' is
     // held with it.
     let pool = crate::regions::pool_ranges();
+    let in_pool = |r: &Resource| {
+        let start = r.data() as usize;
+        matches!(r.backing, Backing::Address(_))
+            && pool.iter().any(|&(s, e)| s <= start && start < e)
+    };
     let mut sizes: Vec<(u64, usize)> = Vec::new();
     let all = textures();
     for &at in all.iter() {
@@ -1721,16 +1724,11 @@ pub(crate) fn census() -> Census {
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
-        let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
+        let place = usize::from(!in_pool(r));
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         if place == 0 {
-            let kind = match r.desc.flags {
-                f if f & 2 != 0 => 0,
-                f if f & 1 != 0 => 1,
-                f if f & 4 != 0 => 2,
-                _ => 3,
-            };
-            let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
+            let kind = kind_of(r.desc.flags);
+            let title = title_bytes(&r.desc) as usize;
             c.pool_all.push((start, start + title, made.as_ref().map_or(0, |(host, _)| host.bytes), kind));
         }
         match made.as_ref() {
@@ -1754,12 +1752,7 @@ pub(crate) fn census() -> Census {
                         }
                     }
                 }
-                let kind = match r.desc.flags {
-                    f if f & 2 != 0 => 0,
-                    f if f & 1 != 0 => 1,
-                    f if f & 4 != 0 => 2,
-                    _ => 3,
-                };
+                let kind = kind_of(r.desc.flags);
                 let size = match host.bytes {
                     b if b < MIB => 0,
                     b if b < 4 * MIB => 1,
@@ -1772,7 +1765,7 @@ pub(crate) fn census() -> Census {
                 cell[1] += host.bytes;
                 sizes.push((host.bytes, at));
                 if place == 0 {
-                    let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
+                    let title = title_bytes(&r.desc) as usize;
                     c.in_pool.push((start, start + title, host.bytes));
                 }
                 if let Some(t) = twin {
@@ -1810,7 +1803,7 @@ pub(crate) fn census() -> Census {
                 }
             }
             None => {
-                let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+                let bytes = title_bytes(&r.desc);
                 count[2] += 1;
                 count[3] += bytes;
                 c.unmade[place][0] += 1;
@@ -1824,7 +1817,6 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let (width, height, slices, mips, format) = r.desc.brief();
         let start = r.data() as usize;
-        let in_pool = matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e);
         let twin = r
             .host
             .made
@@ -1841,9 +1833,9 @@ pub(crate) fn census() -> Census {
                 r.desc.flags,
                 bytes as f64 / MIB as f64,
                 twin.map_or(String::new(), |t| format!(" and twins {:.1} MiB", t as f64 / MIB as f64)),
-                footprint(&r.desc).map_or(0, |f| f.size) as f64 / MIB as f64,
+                title_bytes(&r.desc) as f64 / MIB as f64,
                 creation(at as This).name(),
-                if in_pool { "in the alias pool" } else { "outside the alias pool" },
+                if in_pool(r) { "in the alias pool" } else { "outside the alias pool" },
             ),
         ));
     }
@@ -2702,16 +2694,9 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
-    const DEFAULT: HeapProperties = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 1,
-        visible_nodes: 1,
-    };
     let made = hand_out_resource(
         desc,
-        DEFAULT,
+        HeapProperties::DEFAULT,
         0,
         Backing::Address(address as *mut u8),
         layout,
@@ -2794,17 +2779,25 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
     };
     const COMMON: u32 = 0;
-    const DEFAULT: HeapProperties = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 1,
-        visible_nodes: 1,
-    };
-    let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
+    let mut resource = new_resource(
+        desc,
+        HeapProperties::DEFAULT,
+        0,
+        Backing::Handle(handle),
+        COMMON,
+        clear,
+        &[],
+    );
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
-    resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
+    *resource
+        .host
+        .made
+        .get_mut()
+        .unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    resource
+        .host
+        .host_written
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2840,13 +2833,10 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
+    let mut found: Vec<AtAddress> = placed_at(address)
+        .into_iter()
+        .map(|r| at(r as This, true))
         .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
     // Under the table's lock: a texture leaves it before it is freed.
     let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
@@ -2931,13 +2921,10 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
+    for p in placed_at(address)
+        .into_iter()
+        .filter(|&p| Some(p as This) != viewed)
+    {
         let _ = write!(out, "; for placed views {}", one(p as This));
     }
     out
@@ -2965,13 +2952,12 @@ pub(crate) enum ObjectAt {
 /// with its levels from `first` on as the whole texture: width and height
 /// halved `first` times (at least 1), `first` fewer levels.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
-    // SAFETY: 56 bytes in the description's layout.
-    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let mut d = ResourceDesc::from_words(desc);
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
     let mut out = [0u32; 14];
-    // SAFETY: as above, into 56 bytes.
+    // SAFETY: 56 bytes in the description's layout.
     unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
     out
 }
@@ -2980,21 +2966,18 @@ pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32;
 /// description `desc` (words); `None` for a buffer or a description the
 /// layout library does not know.
 pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = ResourceDesc::from_words(desc);
     if d.dimension == BUFFER {
         return None;
     }
-    let t = texture_layout(&d)?;
-    Some(t.planes.first()?.layout.clone())
+    Some(texture_layout(&d)?.planes.into_iter().next()?.layout)
 }
 
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
 pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = ResourceDesc::from_words(desc);
     if d.dimension == BUFFER {
         return None;
     }
@@ -3008,8 +2991,7 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// resource description `desc` (words), made in the copy destination state.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     const COPY_DEST: u32 = 0x400;
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = ResourceDesc::from_words(desc);
     host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
 }
 
@@ -3021,6 +3003,16 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// and so is its host texture once made.
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The resources of [`PLACED_TEXTURES`] at `address`.
+fn placed_at(address: u64) -> Vec<usize> {
+    PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, &r)| r)
+        .collect()
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3050,8 +3042,7 @@ pub(crate) fn placed_filler_twins() -> u64 {
 /// `desc` (as words) takes where the title placed it; `None` for a buffer
 /// and for a description without a size.
 pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = ResourceDesc::from_words(desc);
     if d.dimension == BUFFER {
         return None;
     }
@@ -3069,26 +3060,38 @@ pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
     key
 }
 
-/// The bytes of title memory the mips from `first` on of a texture with the
-/// resource description `desc` take where the title placed it. A title that
-/// streams textures describes every mip of them and has memory for the ones
-/// it streamed in, which a view of it shows: the title puts the
-/// next texture right behind a 1024x1024 one of which 128x128 is there.
+/// [`placed_layout`], and the bytes of title memory the mips from `first`
+/// on take where the title placed the texture (`None` without a size). A
+/// title that streams textures describes every mip of them and has memory
+/// for the ones it streamed in, which a view of it shows: the title puts
+/// the next texture right behind a 1024x1024 one of which 128x128 is there.
 /// (Taken for as long as its description, such a texture lay over its
 /// neighbours: 109,638 views were taken for stale in 8 minutes and showed
 /// nothing from then on, and 700 KB were read for the 12 KB there.)
-pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if first == 0 || d.dimension == BUFFER {
-        return placed_bytes(desc);
+pub(crate) fn placed_layout_from(
+    desc: &[u32; 14],
+    first: u32,
+) -> Option<(texture::Layout, Option<u64>)> {
+    let d = ResourceDesc::from_words(desc);
+    if d.dimension == BUFFER {
+        return None;
     }
-    let whole = placed_bytes(desc)?;
-    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
-        return Some(whole);
+    let t = texture_layout(&d)?;
+    let whole = laid_out(&d, &t).map(|f| f.size);
+    let alignment = t.alignment.max(1);
+    let one_plane = t.planes.len() == 1;
+    let layout = t.planes.into_iter().next()?.layout;
+    let bytes = if first == 0 || !one_plane {
+        whole
+    } else {
+        whole.map(|whole| {
+            layout
+                .bytes_from(first)
+                .next_multiple_of(alignment)
+                .min(whole)
+        })
     };
-    let bytes = t.planes[0].layout.bytes_from(first);
-    Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+    Some((layout, bytes))
 }
 
 /// The first mip a placed texture's view shows. Every view kind with
@@ -3138,8 +3141,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = ResourceDesc::from_words(desc);
     if d.dimension == BUFFER {
         return None;
     }

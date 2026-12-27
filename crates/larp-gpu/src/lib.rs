@@ -23,6 +23,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod bigframe;
 mod byteviews;
 pub mod nvprofile;
 mod pix;
@@ -77,6 +78,7 @@ mod halves;
 mod host;
 mod indirect;
 pub mod list;
+mod longframes;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -93,7 +95,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-mod sampler;
+pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
@@ -124,8 +126,17 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+mod single_owner;
+mod usage;
+
+/// The thread that makes the copy queue's calls.
+mod copyhelper;
+
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use hostmem::title_wc_heap;
+pub use longframes::{last_frame, recording, streamed_in};
+pub use planes::{NATIVE, shown_area};
+pub use stall::stacks_at_stall;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

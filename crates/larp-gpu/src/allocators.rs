@@ -26,11 +26,17 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: for direct lists, for the copy queue's, and for
+/// those of a compute queue (`crate::queues::list_kind` says which a list
+/// is).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -102,7 +108,8 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; KINDS.len()]> =
+    Mutex::new([const { Vec::new() }; KINDS.len()]);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -120,7 +127,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; KINDS.len()],
 }
 
 impl Taken {
@@ -145,7 +152,9 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const {
+        RefCell::new(Taken { frame: 0, by_kind: [const { Vec::new() }; KINDS.len()] })
+    };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -264,15 +273,15 @@ pub(crate) fn skipped() {
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work
-/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
-/// texture state or bottom-of-pipe write; barriers on no texture and state
-/// alone do not count).
+/// by `crate::host::HostList::untouched` and left out of their submission
+/// (`LARP_SKIP_EMPTY_LISTS`: also no barrier, query or work of the layer's
+/// own recorded straight onto them).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// A host list with no work by that measure was sent (diagnostics).
+/// A title list with no work by that measure was left out (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn sent_untouched() {
+pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 

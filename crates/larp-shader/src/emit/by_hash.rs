@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`ROUNDED_POINT_SAMPLES`], [`TILE_FLAGS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -324,6 +324,25 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose point samples must round as the console's sampler does
+/// (`lower::point_rounds`): a console point sampler with its truncation bit clear rounds the
+/// scaled coordinate, the host's truncates it, and at a coordinate made as `n * (1 / size)` it
+/// then reads texel `n - 1` for most `n`. Each such sample's coordinates get 1/512 of a texel
+/// more. What each reads: with the entries. (From larp-more-better 0.8.1,
+/// `by_hash/rounded_point_samples.rs`, GPL-3.0-or-later.)
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// Programs that read or write the sun shadow's words of flags a tile (table 0 +0x780, a typed
+/// R32_UINT view): the shadow and raster classifiers. Through a float handle, as any typed buffer
+/// is taken, the host does not say what bits come of such a view; these take it as unsigned
+/// integers. (From larp-more-better 0.8.1, `emit/by_hash.rs`, GPL-3.0-or-later. The hand-written
+/// ones are `shaders/replace` 191ecaed66eea3b1 and b8f3f7979d6bbc50.)
+const TILE_FLAGS: &[u64] = include!("by_hash/tile_flags.rs");
+
+/// Where the programs of [`TILE_FLAGS`] have that view: the user data that holds the table's
+/// address, the descriptor's dword in the table.
+const TILE_FLAGS_AT: (u8, u32) = (4, 0x780 / 4);
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,6 +362,11 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
+    /// [`TILE_FLAGS`]: the unordered view of one unsigned integer (its table's user data, its
+    /// dword in the table).
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -360,6 +384,8 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        uint_buffer: TILE_FLAGS.contains(&h).then_some(TILE_FLAGS_AT),
     }
 }
 
@@ -375,6 +401,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            rounded_points: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -496,8 +524,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            rounded_points,
+            uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -511,6 +549,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        // (fed only where on: the keys of the programs listed before stay as they were)
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u8(user_data);
+            f.u32(dword);
+        }
+        if rounded_points {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {

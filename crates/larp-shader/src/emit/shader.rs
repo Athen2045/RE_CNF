@@ -13,6 +13,14 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The first register of a stage's direct constants: `b<DIRECT_CBVS + k>` in
+/// [`ROOT_CBV_SPACE`], entry k of [`super::HostShader::direct_cbvs`] (the
+/// title's own root parameters are far below it).
+pub const DIRECT_CBVS: u8 = 128;
+/// The most direct constants a stage has: [`USER_CBV_ROWS`] holds four bits
+/// for each.
+pub const DIRECT_CBVS_MOST: usize = 8;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -178,6 +186,22 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_for`), so the row is one the driver
+/// cannot know when it compiles the program: NVIDIA drivers (seen on
+/// generations 20 to 50, drivers 566 to 621) return stale values for some
+/// reads of root constants at a row the code names, in pixel programs of
+/// mesh-shader pipelines (objects drawn black, grey or flashing). The same
+/// rows read at an unknown row are always right. From larpcity/larp 038c34e
+/// (2026-12-08, GPL-3.0-or-later; #433, #2811).
+pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: for each direct
+/// constant view k ([`DIRECT_CBVS`]) the rows of 16 bytes its constants begin
+/// past the root view's address, in bits 4k to 4k + 3. A root view begins on
+/// 256 bytes; the title's constants begin on 16. The shader adds them to the
+/// rows it reads, so nothing is copied for it.
+pub const USER_CBV_ROWS: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -656,8 +680,15 @@ impl Shader {
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
+
+            self.op(
+                block,
+                "binary.i32",
+                Attr::ReadNone,
+                i32t,
+                40,
+                &[index, null],
+            )
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
@@ -666,8 +697,15 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+
+            self.op(
+                block,
+                "binary.i32",
+                Attr::ReadNone,
+                i32t,
+                40,
+                &[index, last],
+            )
         } else {
             index
         };

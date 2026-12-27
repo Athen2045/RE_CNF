@@ -132,6 +132,48 @@ pub struct AsyncQueue {
     pub event_create: usize,
 }
 
+/// What the build sizes for six async compute contexts, made to hold the
+/// eight that eight recording threads need. A context's slot is 5 + the
+/// bit it takes from `mask` (its maker, title+0x1c2b790, called by nothing
+/// but the start of the recording threads; its destructor, +0x24753a0,
+/// gives the bit back), and the slot is the top byte of its sync points.
+/// The graphics contexts' slots (`Subrender::context_slots`) are another
+/// mask's and address none of this.
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncSlots {
+    /// The slots there are: one for each bit of a byte.
+    pub slots: usize,
+    /// The track slots there are for all contexts together: the render
+    /// thread's, and each recording thread's graphics and async one. A
+    /// context takes its (`ctx+0x12190`) from the word at title+0x75E7EB8
+    /// (0xFFF at first, set at +0x247116E) when it is made (+0x5EB21B0),
+    /// and gets -1 where none is left, with which it reads outside every
+    /// table and texture record there is by this slot (about 460 places in
+    /// 129 functions).
+    pub track_slots: usize,
+    /// `mov byte [mask], 0x3F`.
+    pub mask: Site,
+    /// `lea ecx, [rax - 11]; cmp ecx, -7`, the slot in rax: whether a sync
+    /// point is an async context's (slots 5 to 10), in the two functions
+    /// that tell; and the same for 5 to 12.
+    pub ranges: [Site; 2],
+    pub range_new: &'static [u8],
+    /// `mov ecx, size` before the allocation of the queue's rows, one for
+    /// each slot; a row's size, the rows of the build, and where the queue
+    /// object keeps their address and their count (a dword).
+    pub rows_alloc: Site,
+    pub row: usize,
+    pub rows: usize,
+    pub rows_at: usize,
+    pub count_at: usize,
+    /// The last sync point of each slot from 0 on, a qword each, -1 to
+    /// start with: its offset, its elements, the instructions that address
+    /// it.
+    pub last_sync: usize,
+    pub last_syncs: usize,
+    pub last_sync_sites: u32,
+}
+
 /// The particle manager's three arrays by worker, which lie inside the
 /// object: the object is made longer and the arrays are used at its end.
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +194,25 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The queue of phases to record in parallel, and where a recording thread
+/// (`frame_subrender_worker_main`) takes from it and records what it took
+/// (`apps/larp` `phaseorder.rs`). From larp-more-better 0.8.1; the calls and
+/// the ring's addressing checked in the build's code.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// 128 task pointers, a 0 at the end of each batch; the place last read
+    /// (the next is one behind it) and how many are queued (dwords).
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
+    /// `lock(mutex)`, and the worker's call of it before it takes a task.
+    pub lock: usize,
+    pub lock_call: CallSite,
+    /// `record(task, context, async context)`, and the worker's call of it.
+    pub record: usize,
+    pub record_call: CallSite,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -170,6 +231,7 @@ pub struct Subrender {
     /// `frame_run_render_phases(list)`: its first call makes the recording
     /// threads.
     pub run_phases: usize,
+    pub queue: PhaseQueue,
     /// `mov [count], 5`: the immediate is the instruction's last four bytes.
     pub count: Site,
     /// In `frame_subrender_worker_main`, `mov byte [rax + flag], 1` with the
@@ -184,6 +246,7 @@ pub struct Subrender {
     /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
     pub async_compute: Site,
     pub async_queue: AsyncQueue,
+    pub async_slots: AsyncSlots,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
     /// is made; a context without one indexes with -1. The mask is a byte,
@@ -236,6 +299,21 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     replay: REPLAY,
     dirty_words: DIRTY_TABLE,
     run_phases: 0x43C_38A0,
+    queue: PhaseQueue {
+        ring: 0x9C3_BA30,
+        read: 0x9C3_BE4C,
+        count: 0x9C3_BE50,
+        lock: 0x4E9_B640,
+        lock_call: CallSite {
+            rva: 0x43C_42AC,
+            bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00],
+        },
+        record: 0x43C_4370,
+        record_call: CallSite {
+            rva: 0x43C_430F,
+            bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00],
+        },
+    },
     count: Site { rva: 0x43C_38DC, old: &[0xC7, 0x05, 0x7A, 0x9D, 0x87, 0x05, 0x05, 0x00, 0x00, 0x00] },
     index_store: Site { rva: 0x43C_41DB, old: &[0xC6, 0x80, 0x10, 0x11, 0x00, 0x00, 0x01] },
     tag_index: Site { rva: 0x3_7A5D, old: &[0x44, 0x0F, 0xB6, 0x90, 0x94, 0x12, 0x00, 0x00] },
@@ -266,6 +344,36 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         construct: CallSite { rva: 0x247_89C8, bytes: [0xE8, 0xA3, 0x1C, 0x00, 0x00] },
         events_at: 0x830,
         event_create: 0x19E_CD00,
+    },
+    async_slots: AsyncSlots {
+        slots: 8,
+        track_slots: 12,
+        mask: Site {
+            rva: 0x247_1140,
+            old: &[0xC6, 0x05, 0xCE, 0x6A, 0x17, 0x05, 0x3F],
+        },
+        ranges: [
+            Site {
+                rva: 0x4DA_D00A,
+                old: &[0x8D, 0x48, 0xF5, 0x83, 0xF9, 0xF9],
+            },
+            Site {
+                rva: 0x4FB_0A5D,
+                old: &[0x8D, 0x48, 0xF5, 0x83, 0xF9, 0xF9],
+            },
+        ],
+        range_new: &[0x8D, 0x48, 0xF3, 0x83, 0xF9, 0xF7],
+        rows_alloc: Site {
+            rva: 0x247_A6E1,
+            old: &[0xB9, 0x60, 0x0C, 0x00, 0x00],
+        },
+        row: 0x210,
+        rows: 6,
+        rows_at: 0x18,
+        count_at: 0x24,
+        last_sync: 0x75D_F050,
+        last_syncs: 11,
+        last_sync_sites: 13,
     },
     built: &[
         // `frame_viewport_ctor_q` on element 4 of a static array of

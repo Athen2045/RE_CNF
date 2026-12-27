@@ -121,12 +121,16 @@
 //! them before the fed heap's card buffer is made keep the path above (counted by why,
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
+//!
+//! Clearing retired slots' descriptors before they go back to the heap
+//! (`Ended`, `Kept` drops) from larpcity/larp 3fe1d51 (2026-12-09,
+//! GPL-3.0-or-later).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -306,7 +310,7 @@ struct SetInner {
 /// Sets not yet ended, now (the slots they hold are counted from
 /// [`OPEN_SETS`] when asked, not at each view made); sets given back after
 /// they ended and slots they held, since the start.
-static SETS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SETS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SERIALS: AtomicU64 = AtomicU64::new(1);
 /// The sets not ended: what a change looks through ([`changed`]).
 static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
@@ -447,13 +451,16 @@ impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
         let SetInner { slots, resources, framed } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
+        SETS[1].fetch_add(1, Relaxed);
+        SETS[2].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            for f in &framed {
+                // Per-frame views describe placed memory inline. Their title object is never needed.
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -591,11 +598,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
+                e.clear(generation);
             }
         });
         count_n(N::Looked, looked);
@@ -605,11 +608,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
+                e.clear(generation);
             }
         });
         count_n(N::LookedPlaced, looked);
@@ -781,6 +780,19 @@ pub(crate) struct Kept {
     used: AtomicU64,
 }
 
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
+}
+
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
@@ -801,6 +813,19 @@ struct Entry {
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+
+impl Entry {
+    /// It answers no more for records of `generation`, if it did: counted
+    /// as moved ([`MOVED`]).
+    fn clear(&self, generation: u32) {
+        let key = self.key.load(Acquire);
+        if answers(key, generation) && self.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+            moved_now();
+            count(N::Cleared);
+        }
+    }
+}
+
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -1140,7 +1165,7 @@ struct Carried {
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
     let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
     let mut h = KeyHasher::default();
-    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
+    h.write_u64(super::record_key(r.i, r.generation));
     h.write_u64(u64::from(words[0]) | u64::from(words[1]) << 32);
     h.write_u64(u64::from(words[2]) | u64::from(words[3]) << 32);
     [words[0], words[1], words[2], words[3], (h.finish() >> 32) as u32 | 1]
@@ -1446,6 +1471,61 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     old
 }
 
+/// Puts `kept`, made for records of `generation` under the lock (`held`) of
+/// entry `e`, in the entry, and its bytes in `ranges` as entry `i`'s: the
+/// end of [`take_kept`] and [`take_entry`]. The entry's lock is held until
+/// the ranges' has been taken and given back; `ended`, whether the entry
+/// answers for that generation no more, is asked after both. `now`: the
+/// frame of the use, as the caller read it first.
+fn keep(
+    e: &Entry,
+    [i, generation]: [u32; 2],
+    now: u64,
+    ranges: &Mutex<Option<Ranged<u32, u32>>>,
+    mut held: MutexGuard<'_, Option<Arc<Kept>>>,
+    kept: Arc<Kept>,
+    ended: impl FnOnce() -> bool,
+) -> Got {
+    let mut flags = 0;
+    if super::host::is_texture_view(&kept.view) {
+        flags |= TEXTURE;
+    }
+    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    let old = {
+        let mut ranged = ranges.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = ranged.get_or_insert_with(Ranged::default);
+        // A change told while it was made (after the stamp) that meets it:
+        // this bind uses it, no other finds it, and it ends now, counted as
+        // moved ([`MOVED`]: the list that takes its word is taken again at
+        // its next bind). (A change told after this look finds it in
+        // `ranged` and clears the key.)
+        if kept
+            .range
+            .is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range))
+        {
+            moved_now();
+            count(N::MetWhileMade);
+            retire(Ended::Kept(kept.clone()));
+            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+        }
+        match kept.range {
+            Some((start, end)) => ranged.insert(i, generation, start, end),
+            None => ranged.remove(i),
+        };
+        put_kept(e, &mut held, &kept, new, now)
+    };
+    drop(held);
+    if let Some(old) = old {
+        retire(Ended::Kept(old));
+    }
+    // It ended while its view was made (what ended it found its key not yet
+    // there): forgotten here.
+    if ended() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+    }
+    Got::Staged(Taken::kept(&kept, Found::Table, true))
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
@@ -1465,7 +1545,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
@@ -1478,45 +1558,14 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if is_other(&view) {
         return Got::Other(view);
     }
-    let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
+    let kept = match make_kept(view, super::record_key(i, generation)) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
-        let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged = ranged.get_or_insert_with(Ranged::default);
-        // A change told while it was made (after the stamp) that meets it:
-        // this bind uses it, no other finds it, and it ends now, counted as
-        // moved ([`MOVED`]: the list that takes its word is taken again at
-        // its next bind). (A change told after this look finds it in
-        // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
-            moved_now();
-            count(N::MetWhileMade);
-            retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
-        }
-        match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
-        };
-        put_kept(e, &mut held, &kept, new, now)
-    };
-    drop(held);
-    if let Some(old) = old {
-        retire(Ended::Kept(old));
-    }
-    // Its resource released while it was made (`forgot` found its key
-    // not yet there): forgotten here.
-    if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
-    }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    // Ended: its resource was released (`forgot`).
+    keep(e, [i, generation], now, &RANGED, held, kept, || {
+        view_at(i, generation).is_none()
+    })
 }
 
 /// The staged view of placed record `r`, which carries no slot of a view of
@@ -1531,14 +1580,14 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let Some(e) = PLACED_TABLE.made(i) else {
         return take_placed(r.i, r.generation, make);
     };
-    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+    let words = super::record_key(r.i, r.generation);
     let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -1562,41 +1611,10 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
-        let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged = ranged.get_or_insert_with(Ranged::default);
-        // A change told while it was made (after the stamp) that meets it:
-        // this bind uses it, no other finds it, and it ends now, counted as
-        // moved ([`MOVED`]: the list that takes its word is taken again at
-        // its next bind). (A change told after this look finds it in
-        // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
-            moved_now();
-            count(N::MetWhileMade);
-            retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
-        }
-        match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
-        };
-        put_kept(e, &mut held, &kept, new, now)
-    };
-    drop(held);
-    if let Some(old) = old {
-        retire(Ended::Kept(old));
-    }
-    // The entry ended while its view was made ([`left`] found its key not
-    // yet there): forgotten here.
-    if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
-    }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    // Ended: the entry was given up ([`left`]).
+    keep(e, [i, generation], now, &RANGED_ENTRIES, held, kept, || {
+        e.generation.load(Acquire) != generation
+    })
 }
 
 /// Whether `view` is one the list makes itself ([`Got::Other`]).
@@ -1609,7 +1627,7 @@ fn is_other(view: &View) -> bool {
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
-    let key = u64::from(generation) << 32 | u64::from(i);
+    let key = super::record_key(i, generation);
     let framed = with_mine(|m| {
         m.begin();
         let address = super::placed_address(i, generation)?;
@@ -1831,7 +1849,7 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
     let entry = |place: u64| {
         let r = Record { i, generation, carried: [0; 5] };
-        match named(u64::from(generation) << 32 | u64::from(i), place) {
+        match named(super::record_key(i, generation), place) {
             Some((entry, at)) => entry_words(&r, entry, at),
             None => [0; 5],
         }
@@ -2052,11 +2070,7 @@ impl Mine {
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+        e.clear(generation);
     }
 }
 
@@ -2091,12 +2105,12 @@ fn refused_kind(view: &View) -> usize {
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
         View::Placed(false, resource, desc) if resource[0] != BUFFER => {
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let address = super::named_address(desc);
             Some((address, address.saturating_add(1)))
         }
         View::Placed(_, resource, desc) if resource[0] == BUFFER => {
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let address = super::named_address(desc);
             Some((address, address.saturating_add(len.max(1))))
         }
         View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -2509,7 +2523,7 @@ pub(crate) fn line(frames: f64) {
         per(N::LetGo.into()),
         per(N::LetGoPlaced.into()),
     );
-    let [alive, _, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
+    let [alive, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
     let held: usize = {
         let open: Vec<Arc<FrameSet>> =
             OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();

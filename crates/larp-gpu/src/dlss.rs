@@ -272,7 +272,23 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    render_size_at(width, height, f64::from(f32::from_bits(taken() as u32)))
+}
+
+/// The most pixels rendered at the output's own size (native): the largest the title is known
+/// to render with on a Series S (4K at quality). Its write-combined heap has no room for the
+/// targets of a native 4K.
+const NATIVE_PIXELS: i64 = 2560 * 1440;
+
+/// [`render_size`] at `scale`. At 1 (native: anti-aliasing alone) the output's own size, off the
+/// grid as well: 1080 lines are none of its multiples, and 1072 would be an upscale. Past
+/// [`NATIVE_PIXELS`], quality's.
+fn render_size_at(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let native = scale >= 1.0;
+    if native && i64::from(width) * i64::from(height) <= NATIVE_PIXELS {
+        return (width, height);
+    }
+    let scale = if native { 2.0 / 3.0 } else { scale };
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -306,9 +322,20 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M` and `_L`: DLSS 4.5's second
+/// transformer models. NVIDIA's "Recommended" mapping (its app's model
+/// override) gives M to Performance and L to Ultra Performance; M is the
+/// layer's choice for every other mode too. `LARP_DLSS_PRESET` sets one
+/// preset for all modes.
 const PRESET_M: u32 = 13;
+const PRESET_L: u32 = 12;
+/// `.._K`, DLSS 4's transformer model: native's (larp-more-better 0.8.1 found M to over-sharpen
+/// there, and it costs the card less).
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_PerfQuality_Value_UltraPerformance`.
+const ULTRA_PERFORMANCE: i32 = 3;
+/// `NVSDK_NGX_PerfQuality_Value_DLAA`.
+const DLAA: i32 = 5;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -466,7 +493,8 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    /// `LARP_DLSS_PRESET`, for every mode; None: [`preset_for`]'s.
+    preset: Option<u32>,
     negate_jitter: bool,
 }
 
@@ -590,21 +618,44 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+/// The preset asked for every mode (`LARP_DLSS_PRESET`: a letter or the
+/// number); None, unset or not read, for [`preset_for`]'s. A value NGX has
+/// no preset for is said once and left for [`preset_for`]'s.
+fn preset() -> Option<u32> {
+    let v = std::env::var("LARP_DLSS_PRESET").ok()?;
+    let parsed = parse_preset(&v);
+    if parsed.is_none() && !v.trim().is_empty() {
+        tracing::warn!(
+            value = v.trim(),
+            "DLSS: LARP_DLSS_PRESET is no preset NGX has (A to O, or 0 to 15); each mode's own is used"
+        );
     }
+    parsed
+}
+
+/// `LARP_DLSS_PRESET`'s value: a letter A..O or a number NGX has a preset
+/// for, 0 (its default) to 15 (O); anything else is None. Ported from
+/// larpcity/larp 823a7ad (2026-12-07, GPL-3.0-or-later): a number used to go
+/// to NGX unchecked.
+fn parse_preset(v: &str) -> Option<u32> {
+    let v = v.trim();
+    match v.parse::<u32>() {
+        Ok(n) => (n <= 15).then_some(n),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+            _ => None,
+        },
+    }
+}
+
+/// The preset hinted for a perf-quality value ([`perf_quality`]): the one
+/// asked, else L for Ultra Performance, K for native and M for the rest ([`PRESET_M`]).
+fn preset_for(asked: Option<u32>, quality: i32) -> u32 {
+    asked.unwrap_or(match quality {
+        ULTRA_PERFORMANCE => PRESET_L,
+        DLAA => PRESET_K,
+        _ => PRESET_M,
+    })
 }
 
 fn preset_name(preset: u32) -> String {
@@ -722,7 +773,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.map_or("M (L for ultra performance)".to_owned(), preset_name),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -744,6 +795,7 @@ pub fn mode_picked(picked: u32, answered: u32) {
 struct Feature {
     handle: usize,
     params: usize,
+    history: History,
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
@@ -769,19 +821,119 @@ impl Drop for Feature {
     }
 }
 
+/// Which of a context's dispatches can build on this feature's history:
+/// only the one right after a dispatch evaluated without failing (the
+/// title's motion vectors span one frame). A dispatch that recorded
+/// nothing (no host list or input) or whose evaluation failed leaves the
+/// history behind, and the next one starts it anew. Ported from
+/// larpcity/larp 61ad5b8 and 7c2e53d (2026-12-06, GPL-3.0-or-later).
+#[derive(Default)]
+struct History {
+    /// The dispatch that follows the last evaluated one (dispatches count
+    /// from one); zero: no history.
+    next_dispatch: AtomicU64,
+}
+
+impl History {
+    /// Whether dispatch `dispatch` starts the history anew: the title asks
+    /// it, or it does not follow the last evaluated one. Under the NGX
+    /// lock, with the evaluation.
+    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    }
+
+    /// Whether there is a history `dispatch` does not follow: one or more
+    /// dispatches since the last evaluation never reached NGX.
+    fn skipped(&self, dispatch: u64) -> bool {
+        let next = self.next_dispatch.load(Relaxed);
+        next != 0 && next != dispatch
+    }
+
+    fn evaluated(&self, dispatch: u64, result: u32) {
+        let next = if succeeded(result) {
+            dispatch.wrapping_add(1)
+        } else {
+            0
+        };
+        self.next_dispatch.store(next, Relaxed);
+    }
+}
+
+/// What a feature is made for: render and output size, auto exposure.
+type Wanted = ([u32; 2], [u32; 2], bool);
+
+/// A feature NGX would not make, and when it is asked for again.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Refused {
+    wanted: Wanted,
+    /// Refusals of it in a row.
+    tries: u32,
+    /// The frame from which it is tried again; None: never this run (NGX
+    /// cannot make it at any size, [`never_made`]).
+    retry_at: Option<u64>,
+}
+
+impl Refused {
+    /// After NGX refused `wanted` with `result` at frame `now`, `earlier`
+    /// being the refusal before.
+    fn after(earlier: Option<Refused>, wanted: Wanted, now: u64, result: u32) -> Refused {
+        let same = earlier.filter(|r| r.wanted == wanted);
+        let tries = 1 + same.map_or(0, |r| r.tries);
+        let retry_at = (!never_made(result)).then(|| now + retry_after(tries));
+        Refused {
+            wanted,
+            tries,
+            retry_at,
+        }
+    }
+
+    /// Whether `wanted` is not to be tried at frame `now`.
+    fn waits(&self, wanted: Wanted, now: u64) -> bool {
+        self.wanted == wanted && self.retry_at.is_none_or(|at| now < at)
+    }
+}
+
+/// Frames before the `tries`th refusal in a row is tried again:
+/// [`RETRY_FRAMES`], doubled after each refusal up to [`RETRY_DOUBLINGS`]
+/// times (120 frames to 3,840: 4 s to about 2 min at 30 fps), so a
+/// refusal that lasts costs ever fewer creations and their hitches.
+fn retry_after(tries: u32) -> u64 {
+    RETRY_FRAMES << tries.saturating_sub(1).min(RETRY_DOUBLINGS)
+}
+
+const RETRY_DOUBLINGS: u32 = 5;
+
+/// Whether NGX's `result` for making a feature says this system cannot make
+/// it at any size (`NVSDK_NGX_Result_FAIL_FeatureNotSupported`,
+/// `_FeatureNotFound`): not tried again this run. Other refusals (memory,
+/// a size, a parameter) may pass later. The codes as larpcity/larp 791bc32
+/// (2026-12-09, GPL-3.0-or-later) gives frame generation up on.
+fn never_made(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
     feature: Mutex<Option<Arc<Feature>>>,
-    /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// The title's dispatches on it so far, those that recorded nothing
+    /// too ([`History`]).
+    dispatches: AtomicU64,
+    /// The last feature that could not be made ([`Refused`]): not tried
+    /// again before its time, as long as the title asks the same.
+    refused: Mutex<Option<Refused>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
+
+/// Frames after a refused creation before the same feature is tried again
+/// (the first time: [`retry_after`] doubles it). A refusal is often the
+/// card's memory, full for a moment at a frame reset (4K output with frame
+/// generation); without a retry the title's output would keep its last
+/// picture until the next reset.
+const RETRY_FRAMES: u64 = 120;
 
 /// Since the start: features made and released, the detour's answers that
 /// were not the title's.
@@ -806,6 +958,62 @@ static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// most, and how many were not finite.
 #[cfg(feature = "diagnostics")]
 static PRE_EXPOSURE: Mutex<Option<([f32; 2], u64)>> = Mutex::new(None);
+
+/// What the dispatches since the last report said of the picture's
+/// brightness ([`report_colour`]).
+struct ColourSeen {
+    /// The host copies' formats of the title's colour and output, as the
+    /// last dispatch had them (0: no host copy).
+    formats: [i32; 2],
+    /// The title passed an exposure texture.
+    exposure: bool,
+    /// The pre-exposure: least, most, last.
+    pre_exposure: [f32; 3],
+}
+
+static COLOUR: Mutex<Option<ColourSeen>> = Mutex::new(None);
+
+/// A dispatch's part in [`ColourSeen`], with the card's times on
+/// (`crate::cardzones::times`): once a frame.
+fn note_colour(color: This, exposure: This, out: This, pre_exposure: f32) {
+    let format = |resource: This| {
+        if resource.is_null() {
+            return 0;
+        }
+        // SAFETY: a live host resource; asks for its description.
+        crate::resource::host_resource(resource).map_or(0, |r| unsafe { r.GetDesc() }.Format.0)
+    };
+    let mut seen = COLOUR.lock().unwrap_or_else(|e| e.into_inner());
+    let [least, most, _] = seen.as_ref().map_or([pre_exposure; 3], |s| s.pre_exposure);
+    *seen = Some(ColourSeen {
+        formats: [format(color), format(out)],
+        exposure: !exposure.is_null(),
+        pre_exposure: [
+            least.min(pre_exposure),
+            most.max(pre_exposure),
+            pre_exposure,
+        ],
+    });
+}
+
+/// With the card's times on: the formats of the picture the upscaler reads
+/// and writes, and the pre-exposure the title has it in. A picture kept very
+/// dark in R11G11B10 loses its steps (flat patches with coloured edges).
+pub(crate) fn report_colour() {
+    let Some(s) = COLOUR.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    tracing::info!(
+        "upscaler's picture (LARP_CARD_TIMES): colour format {}, output format {} (26: R11G11B10, 10: 16-bit float), \
+         exposure texture {}, pre-exposure {:e} to {:e}, last {:e}",
+        s.formats[0],
+        s.formats[1],
+        if s.exposure { "given" } else { "not given" },
+        s.pre_exposure[0],
+        s.pre_exposure[1],
+        s.pre_exposure[2],
+    );
+}
 
 /// Diagnostics: what a dispatch asks, as far as it stays the same from
 /// frame to frame: the five resources (colour, depth, motion vectors,
@@ -906,6 +1114,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
+        dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
     };
@@ -1038,14 +1247,28 @@ fn once_unknown(call: &str, kind: u64) {
     }
 }
 
+/// Whether the `n`th of a kind of failure is said: the 1st, 10th, 100th
+/// and so on. Release builds have no report line, so a failure that goes on
+/// is still seen in the log, and one that repeats every frame is not said
+/// every frame.
+pub(crate) fn say_failure(n: u64) -> bool {
+    let mut m = n;
+    while m >= 10 && m.is_multiple_of(10) {
+        m /= 10;
+    }
+    m == 1
+}
+
 fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Relaxed) + 1;
+    if say_failure(n) {
         tracing::error!(
             what,
             result = format_args!("{result:#x}"),
-            "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
+            failures = n,
+            "DLSS: a call failed; the title's upscaled picture is not written (said at the 1st, 10th, 100th… failure)"
         );
     }
 }
@@ -1053,13 +1276,17 @@ fn once_failed(what: &str, result: u32) {
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
 /// ratio.
-fn perf_quality(ratio: f32) -> i32 {
-    match ratio {
-        r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
-        r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+fn perf_quality(render: [u32; 2], output: [u32; 2]) -> i32 {
+    if render == output {
+        return DLAA;
+    }
+    // (DLAA is for one size alone: between 1072 and 1080 lines it leaves a black band, as
+    // larp-more-better 0.8.1 found.)
+    match render[0] as f32 / output[0].max(1) as f32 {
+        r if r >= 0.65 => 2, // MaxQuality (0.667)
+        r if r >= 0.57 => 1, // Balanced (0.58)
+        r if r >= 0.49 => 0, // MaxPerf (0.5)
+        _ => 3,              // UltraPerformance (0.333)
     }
 }
 
@@ -1072,17 +1299,17 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
-) -> Option<Feature> {
+) -> Result<Feature, u32> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
         once_failed("allocating a parameter map", result);
-        return None;
+        return Err(result);
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1109,15 +1336,16 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
+    // Each mode's hint, by its perf-quality value ([`perf_quality`]).
+    for (hint, mode) in [
+        (c"DLSS.Hint.Render.Preset.DLAA", 5),
+        (c"DLSS.Hint.Render.Preset.Quality", 2),
+        (c"DLSS.Hint.Render.Preset.Balanced", 1),
+        (c"DLSS.Hint.Render.Preset.Performance", 0),
+        (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset_for(ngx.preset, mode));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1135,18 +1363,25 @@ fn make_feature(
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         once_failed("creating the feature", result);
-        return None;
+        return Err(result);
     }
     CREATED.fetch_add(1, Relaxed);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset_for(ngx.preset, quality)),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
-    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
+    Ok(Feature {
+        handle: handle as usize,
+        params: params as usize,
+        history: History::default(),
+        render,
+        output,
+        auto_exposure,
+    })
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1269,10 +1504,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    if crate::cardzones::times() {
+        note_colour(color, exposure, out, pre_exposure);
+    }
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1314,11 +1553,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let wanted: Wanted = (wanted_render, upscale, auto_exposure);
+            let now = crate::frame::current();
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
-            } else if *refused == Some(asked) {
+            } else if refused.is_some_and(|r| r.waits(wanted, now)) {
                 (None, slot.take())
             } else {
                 made_here = true;
@@ -1326,8 +1566,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
                 };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
+                *refused = match &made {
+                    Ok(_) => {
+                        if let Some(r) = refused.filter(|r| r.wanted == wanted) {
+                            tracing::info!(
+                                tries = r.tries,
+                                "DLSS: the feature refused before was made on a later try"
+                            );
+                        }
+                        None
+                    }
+                    Err(result) => {
+                        let r = Refused::after(*refused, wanted, now, *result);
+                        if r.retry_at.is_none() {
+                            tracing::error!(
+                                result = format_args!("{result:#x}"),
+                                "DLSS: NGX cannot make the upscaler on this system at any size; not tried again \
+                                 this run, and the title's output keeps what it had (LARP_UPSCALER=fsr upscales \
+                                 with FSR)"
+                            );
+                        }
+                        Some(r)
+                    }
+                };
+                let feature = made.ok().map(Arc::new);
                 let old = std::mem::replace(&mut *slot, feature.clone());
                 (feature, old)
             }
@@ -1343,8 +1605,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let result = {
+        let (result, reset) = {
             let _held = lock();
+            if feature.history.skipped(dispatch) && !reset {
+                // Said for the first few: a release build counts resets
+                // nowhere else.
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(
+                        dispatch,
+                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 \
+                         times at most)"
+                    );
+                }
+            }
+            // (Frame generation gets the same reset: `Dispatched` below.)
+            let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1362,7 +1638,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
-            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            let result = unsafe {
+                (ngx.evaluate)(
+                    raw,
+                    feature.handle as *const c_void,
+                    map.params,
+                    std::ptr::null(),
+                )
+            };
+            feature.history.evaluated(dispatch, result);
+            (result, reset)
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
@@ -1452,4 +1737,121 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NGX_SUCCESS: u32 = 1;
+    const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn a_missed_dispatch_resets_history_once() {
+        let history = History::default();
+        assert!(history.needs_reset(1, false));
+        history.evaluated(1, NGX_SUCCESS);
+        assert!(!history.needs_reset(2, false));
+        // Dispatch 2 recorded nothing: NGX never saw it.
+        assert!(history.needs_reset(3, false) && history.skipped(3));
+        history.evaluated(3, NGX_SUCCESS);
+        assert!(!history.needs_reset(4, false));
+    }
+
+    #[test]
+    fn a_failed_evaluation_leaves_no_history() {
+        let history = History::default();
+        assert!(!history.skipped(1));
+        history.evaluated(1, NGX_SUCCESS);
+        assert!(history.needs_reset(2, true));
+        history.evaluated(2, NGX_FAIL);
+        assert!(history.needs_reset(3, false) && !history.skipped(3));
+        history.evaluated(3, NGX_SUCCESS);
+        assert!(!history.needs_reset(4, false));
+    }
+
+    #[test]
+    fn refusals_back_off_and_never_made_stops() {
+        let wanted: Wanted = ([1920, 1088], [3840, 2160], true);
+        let other: Wanted = ([1280, 720], [3840, 2160], true);
+        let memory = 0xBAD0_000D;
+        let r = Refused::after(None, wanted, 100, memory);
+        assert_eq!((r.tries, r.retry_at), (1, Some(220)));
+        assert!(r.waits(wanted, 219) && !r.waits(wanted, 220) && !r.waits(other, 150));
+        let r = Refused::after(Some(r), wanted, 220, memory);
+        assert_eq!((r.tries, r.retry_at), (2, Some(460)));
+        let r = (0..10).fold(r, |r, _| Refused::after(Some(r), wanted, 0, memory));
+        assert_eq!(r.retry_at, Some(RETRY_FRAMES << RETRY_DOUBLINGS));
+        // Another size starts the count again.
+        assert_eq!(Refused::after(Some(r), other, 0, memory).tries, 1);
+        for never in [0xBAD0_0001, 0xBAD0_0004] {
+            let r = Refused::after(None, wanted, 100, never);
+            assert!(r.retry_at.is_none() && r.waits(wanted, u64::MAX) && !r.waits(other, 0));
+        }
+    }
+
+    #[test]
+    fn presets_ngx_lacks_are_refused() {
+        assert_eq!(parse_preset("L"), Some(PRESET_L));
+        assert_eq!(parse_preset(" k "), Some(11));
+        assert_eq!(parse_preset("13"), Some(PRESET_M));
+        assert_eq!(parse_preset("0"), Some(0));
+        assert_eq!(parse_preset("15"), Some(15));
+        for bad in ["", "Z", "16", "99", "-1"] {
+            assert_eq!(parse_preset(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn failures_said_at_powers_of_ten() {
+        let said: Vec<u64> = (1..=2000).filter(|&n| say_failure(n)).collect();
+        assert_eq!(said, [1, 10, 100, 1000]);
+    }
+
+    #[test]
+    fn presets_by_mode() {
+        let at = |width, height| perf_quality([width, height], [1920, 1080]);
+        assert_eq!(preset_for(None, at(960, 544)), PRESET_M);
+        assert_eq!(preset_for(None, at(1280, 720)), PRESET_M);
+        assert_eq!(preset_for(None, at(1920, 1080)), PRESET_K);
+        assert_eq!(preset_for(None, at(640, 368)), PRESET_L);
+        assert_eq!(preset_for(Some(11), at(640, 368)), 11);
+        assert_eq!(preset_name(PRESET_L), "L");
+        assert_eq!(preset_name(PRESET_M), "M");
+    }
+
+    #[test]
+    fn modes_on_the_grid() {
+        // The settings' scales at a 3840 output, to the title's 16-pixel grid.
+        let at = |scale: f64| {
+            let (w, h) = render_size_at(3840, 2160, scale);
+            perf_quality([w as u32, h as u32], [3840, 2160])
+        };
+        let modes = [at(0.667), at(0.58), at(0.5), at(0.333)];
+        assert_eq!(modes, [2, 1, 0, ULTRA_PERFORMANCE]);
+    }
+
+    #[test]
+    fn native_is_the_output_up_to_what_the_heap_holds() {
+        assert_eq!(render_size_at(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(render_size_at(1920, 1200, 1.0), (1920, 1200));
+        assert_eq!(render_size_at(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(
+            render_size_at(3840, 2160, 1.0),
+            (2560, 1440),
+            "quality past it"
+        );
+        assert_eq!(render_size_at(1920, 1080, 2.0 / 3.0), (1280, 720));
+        // Close to one size is still an upscale.
+        assert_eq!(perf_quality([1920, 1072], [1920, 1080]), 2);
+    }
+
+    #[test]
+    fn jitter_as_fsr() {
+        // FSR's first phases: Halton (2, 3) from index 1.
+        assert_eq!(halton(1, 2), 0.5);
+        assert_eq!(halton(2, 2), 0.25);
+        assert!((halton(1, 3) - 1.0 / 3.0).abs() < 1e-6);
+        assert!((halton(2, 3) - 2.0 / 3.0).abs() < 1e-6);
+    }
 }

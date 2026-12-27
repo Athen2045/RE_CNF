@@ -1295,7 +1295,7 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// For the reservations' lines: [`OWNED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn owned_copies() -> [u64; 3] {
     std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1330,7 +1330,7 @@ pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
 static TAKEN_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the write-combined heap's lines: [`TAKEN_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn taken_copies() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1341,7 +1341,7 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1636,8 +1636,18 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        list.defer_refresh(
+            self,
+            address as usize,
+            self.clamp(address, len) as usize,
+            ask,
+        );
+    }
+
+    /// `len` bytes from `address`, cut at the copy's end: the range
+    /// [`Shadow::refresh`] asks of a list.
+    pub(crate) fn clamp(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -2590,10 +2600,10 @@ impl Shadow {
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(&outside(from, to, busy.clone()))
+        {
+            return bytes;
         }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
@@ -3208,6 +3218,8 @@ struct Kept {
     from: u64,
     until: u64,
     end: u64,
+    // The `Rc` is the thread's own count ([`Found`]); the `Arc` is shared.
+    #[allow(clippy::redundant_allocation)]
     copy: std::rc::Rc<Arc<Shadow>>,
 }
 
@@ -3217,6 +3229,7 @@ struct Kept {
 /// one line of memory all of them write at every view made and every
 /// address looked up. [`Found::shared`] takes the copy's own count, for
 /// what outlives the ask or leaves the thread.
+#[allow(clippy::redundant_allocation)]
 pub(crate) enum Found {
     Kept(std::rc::Rc<Arc<Shadow>>),
     Shared(Arc<Shadow>),
@@ -4539,7 +4552,7 @@ pub(crate) fn window_cover() -> u64 {
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
 /// byte once.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
     let (mut covered, mut reached) = (0, 0);
     for (start, bytes) in windows {

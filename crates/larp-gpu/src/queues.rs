@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,72 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_ASYNC_COMPUTE=1`: host queue [`COMPUTE`] is a compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), whose work the card can run beside
+/// the graphics queue's; else it is a second direct queue, which takes
+/// turns with the first. (The same switch keeps the title's async compute
+/// on with more recording threads than its build has, `apps/larp`
+/// `subrender.rs`.) Not with one host queue or with submissions that are
+/// waited for (`crate::host::late`), which all run on [`GRAPHICS`].
+///
+/// A compute queue takes lists of its own type only, so a title list of the
+/// compute kind has its host lists, their preludes and what runs behind
+/// them made of it (`crate::host::HostList::compute`), and nothing on them
+/// names a state of the graphics stages (`crate::barriers` `compute`,
+/// [`legacy_state`]). The waits between the queues are fence waits, which
+/// a compute queue takes as they are.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1");
+        let on = on && !one() && crate::host::late();
+        if on {
+            tracing::info!("host queues: the title's compute queues run on a compute queue (LARP_ASYNC_COMPUTE=1)");
+        }
+        on
+    })
+}
+
+/// The type of host queue [`COMPUTE`] and of the lists it runs.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// Whether the host lists of a title list of `kind` (2: compute) are of the
+/// compute type.
+pub(crate) fn compute_list(kind: u32) -> bool {
+    kind == 2 && async_compute()
+}
+
+/// The kind of allocator (`crate::allocators`) for a list of the compute
+/// type or not.
+pub(crate) const fn list_kind(compute: bool) -> usize {
+    if compute {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
+
+/// Resource state `state` as a list of the compute type (`compute`) may
+/// name it: a buffer's or a texture's read states are several together, and
+/// those of the graphics stages (index buffer, pixel shader, resolve,
+/// targets) are refused there.
+pub(crate) const fn legacy_state(compute: bool, state: u32) -> u32 {
+    // VERTEX_AND_CONSTANT_BUFFER, UNORDERED_ACCESS,
+    // NON_PIXEL_SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST, COPY_SOURCE,
+    // RAYTRACING_ACCELERATION_STRUCTURE.
+    const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+    if compute {
+        state & COMPUTE_STATES
+    } else {
+        state
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -104,6 +164,33 @@ fn one() -> bool {
 /// The other host queue.
 pub(crate) const fn other(queue: usize) -> usize {
     1 - queue
+}
+
+/// The host queue for a submission of the title's to `queue` whose host
+/// lists are of the compute type or not (`lists`): a queue runs lists of
+/// its own type only. The title gives a queue lists of its kind, so this
+/// changes nothing; a list of another kind goes where it can run, and is
+/// said. `None` where the lists are of both types.
+pub(crate) fn for_lists(queue: usize, lists: impl Iterator<Item = bool>) -> Option<usize> {
+    let (mut compute, mut direct) = (false, false);
+    lists.for_each(|c| *(if c { &mut compute } else { &mut direct }) = true);
+    let to = match (compute, direct) {
+        (false, false) => queue,
+        (true, false) => COMPUTE,
+        (false, true) => GRAPHICS,
+        (true, true) => return None,
+    };
+    if to != queue {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                from = name(queue),
+                to = name(to),
+                "host queues: lists of another type than their queue's; sent to the queue of their type (said once)"
+            );
+        });
+    }
+    Some(to)
 }
 
 /// A host queue's name for the log.
@@ -449,4 +536,29 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_go_to_the_queue_of_their_type() {
+        let to = |queue, lists: &[bool]| for_lists(queue, lists.iter().copied());
+        assert_eq!(to(COMPUTE, &[]), Some(COMPUTE));
+        assert_eq!(to(COMPUTE, &[true, true]), Some(COMPUTE));
+        assert_eq!(to(GRAPHICS, &[false]), Some(GRAPHICS));
+        assert_eq!(to(COMPUTE, &[false]), Some(GRAPHICS));
+        assert_eq!(to(GRAPHICS, &[true]), Some(COMPUTE));
+        assert_eq!(to(GRAPHICS, &[true, false]), None);
+    }
+
+    #[test]
+    fn a_compute_list_names_no_graphics_state() {
+        // GENERIC_READ: vertex/constant, index, both shader reads, indirect,
+        // copy source.
+        assert_eq!(legacy_state(true, 0xAC3), 0xA41);
+        assert_eq!(legacy_state(false, 0xAC3), 0xAC3);
+        assert_eq!(legacy_state(true, 0x4 | 0x10 | 0x80), 0);
+    }
 }

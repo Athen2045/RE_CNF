@@ -14,14 +14,12 @@
 //! compared after submissions. That is the title's own classification of memory set against
 //! our copying, logged with the copy statistics.
 
-// Only diagnostics builds count and log.
-#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What is counted per reservation.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
 enum Count {
     /// Refreshes of a host copy whose range starts here.
@@ -67,10 +65,13 @@ enum Count {
     Into,
 }
 
+#[cfg(feature = "diagnostics")]
 const COUNTS: usize = 23;
 
-/// Why a buffer's host copy read title memory.
+/// Why a buffer's host copy read title memory (counted in diagnostics
+/// builds; some reasons are only told there).
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) enum Why {
     /// The page was never copied before.
     First,
@@ -84,7 +85,9 @@ pub(crate) enum Why {
     Final,
 }
 
+#[cfg(feature = "diagnostics")]
 const WHYS: usize = 5;
+#[cfg(feature = "diagnostics")]
 const WHY_WORDS: [&str; WHYS] =
     ["never copied before", "said written", "not watched", "a root view by size", "a final range's one copy"];
 
@@ -96,11 +99,13 @@ struct Region {
     kind: u32,
     flags: u64,
     protect: u32,
+    #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; COUNTS],
 }
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 /// The same counts for memory in no reservation.
+#[cfg(feature = "diagnostics")]
 static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// The title's alias pool is owned by the GPU: its host copies are the
@@ -160,6 +165,7 @@ static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// hooks.
 static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Taken buffers now, and their bytes.
+#[cfg(feature = "diagnostics")]
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
 /// the buffer ([`taken_met`]). Locked after [`OWNED`], never before it.
@@ -428,25 +434,33 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
     ANY_OWNED.store(true, Relaxed);
     ANY_TAKEN.store(true, Relaxed);
-    TAKEN_NOW[0].fetch_add(1, Relaxed);
-    TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        TAKEN_NOW[0].fetch_add(1, Relaxed);
+        TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    }
     true
 }
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
 /// creation that failed). False if none was taken there.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
     owned.remove(&start);
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
-    TAKEN_NOW[0].fetch_sub(1, Relaxed);
-    TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        TAKEN_NOW[0].fetch_sub(1, Relaxed);
+        TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
+    }
     ANY_OWNED.store(!owned.is_empty(), Relaxed);
     true
 }
 
 /// Taken buffers now and their bytes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn taken_now() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
 }
@@ -770,6 +784,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         kind,
         flags,
         protect,
+        #[cfg(feature = "diagnostics")]
         counts: [const { AtomicU64::new(0) }; COUNTS],
     });
 }
@@ -780,6 +795,7 @@ fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
 
 /// The counters of the reservation `at` lies in, and where the next border
 /// of any reservation above `at` is.
+#[cfg(feature = "diagnostics")]
 fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
     let border = regions
         .iter()
@@ -792,6 +808,7 @@ fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
 
 /// One event at `from` with `bytes[from..to)` split at the borders of the
 /// reservations.
+#[cfg(feature = "diagnostics")]
 fn count(from: usize, to: usize, event: Count, bytes: Count) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
@@ -858,6 +875,7 @@ pub(crate) fn describe(base: usize) -> String {
 
 /// A refresh of a host copy was asked about title memory `[from, from + len)`
 /// and took `us`. The time goes to the reservation the range starts in.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
     count(from, from + len, Count::Refreshes, Count::Asked);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -865,6 +883,7 @@ pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
 }
 
 /// Title memory `[from, to)` was read into a buffer's host copy.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn read(from: usize, to: usize) {
     count(from, to, Count::Reads, Count::Read);
 }
@@ -872,25 +891,31 @@ pub(crate) fn read(from: usize, to: usize) {
 /// Title memory `[from, to)` is read into a buffer's host copy for this
 /// reason (counted beside [`read`]; what no caller gives a reason for shows
 /// as the difference).
+/// Nothing in other builds: only the diagnostics read the counts, and
+/// release builds took the reservations' lock here for them.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn why(from: usize, to: usize, why: Why) {
     #[cfg(feature = "diagnostics")]
-    crate::finals::reading(match why {
-        Why::First | Why::Written | Why::Unwatched => crate::finals::Reader::Refresh,
-        Why::BySize => crate::finals::Reader::BySize,
-        Why::Final => crate::finals::Reader::Once,
-    });
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let mut at = from;
-    while at < to {
-        let (c, border) = counters(&regions, at);
-        let upto = border.min(to);
-        c[Count::Why as usize + why as usize].fetch_add((upto - at) as u64, Relaxed);
-        at = upto;
+    {
+        crate::finals::reading(match why {
+            Why::First | Why::Written | Why::Unwatched => crate::finals::Reader::Refresh,
+            Why::BySize => crate::finals::Reader::BySize,
+            Why::Final => crate::finals::Reader::Once,
+        });
+        let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        let mut at = from;
+        while at < to {
+            let (c, border) = counters(&regions, at);
+            let upto = border.min(to);
+            c[Count::Why as usize + why as usize].fetch_add((upto - at) as u64, Relaxed);
+            at = upto;
+        }
     }
 }
 
 /// A refresh that starts at `from` spent `us` asking which pages were
 /// written.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn asked(from: usize, us: u64) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
@@ -948,6 +973,7 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
 
 /// `len` bytes at `from` were read by one of the two functions every read
 /// of title memory goes through (`crate::host::copy_mapped`, `read_into`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn read_any(from: usize, len: usize) {
     count(from, from + len, Count::AllReads, Count::AllRead);
     #[cfg(feature = "diagnostics")]
@@ -956,6 +982,7 @@ pub(crate) fn read_any(from: usize, len: usize) {
 
 /// Title memory `[from, from + len)` was compared with what shaders left in
 /// its host copy after a submission, and `written` bytes of it put back.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn compared(from: usize, len: usize, written: usize) {
     count(from, from + len, Count::Compares, Count::Compared);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -964,6 +991,7 @@ pub(crate) fn compared(from: usize, len: usize, written: usize) {
 
 /// A refresh of a host copy of memory the GPU owns was
 /// asked for `[from, from + len)` and not made.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn kept(from: usize, len: usize) {
     count(from, from + len, Count::Kept, Count::KeptBytes);
 }
@@ -971,6 +999,7 @@ pub(crate) fn kept(from: usize, len: usize) {
 /// Shaders of a list may write `[from, from + len)` of
 /// a host copy of memory the GPU owns; nothing is snapshotted, compared or
 /// put back.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn unbacked(from: usize, len: usize) {
     count(from, from + len, Count::Unbacked, Count::UnbackedBytes);
 }
@@ -978,12 +1007,14 @@ pub(crate) fn unbacked(from: usize, len: usize) {
 /// A GPU copy of the title's of `len` bytes from `src`
 /// to `dst` was done on the card between host copies; counted where the
 /// side the GPU owns is (the destination if both are).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn on_card(dst: usize, src: usize, len: usize) {
     let at = if owned(dst, len) { dst } else { src };
     count(at, at + len, Count::OnCard, Count::OnCardBytes);
 }
 
 /// A copy done in title memory writes `[to, to + len)`.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn into(to: usize, len: usize) {
     if !touches_owned(to, len) {
         return;
@@ -1125,14 +1156,16 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
 }
 
 /// The stale reads by reader since the start, most bytes first.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
     let by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(String, u64, u64)> = by.iter().map(|e| (e.0.to_string(), e.1, e.2)).collect();
-    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.sort_by_key(|e| std::cmp::Reverse(e.2));
     out
 }
 
 /// The console's protection bits in words.
+#[cfg(feature = "diagnostics")]
 fn words(flags: u64, protect: u32) -> String {
     let mut w = Vec::new();
     w.push(match flags & 3 {
@@ -1167,6 +1200,7 @@ fn words(flags: u64, protect: u32) -> String {
 
 /// Logs the counts per frame, the reservations with most bytes read first,
 /// and once the whole table.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn log(frames: f64) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     static TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

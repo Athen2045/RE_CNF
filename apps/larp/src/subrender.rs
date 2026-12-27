@@ -35,10 +35,19 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Async compute is turned off by the title's own switch, unless
+//! `LARP_ASYNC_COMPUTE=1` (which also makes the host queue it runs on a
+//! compute one, `larp-gpu` `queues.rs`). Each recording thread has a second
+//! context for it, and the build has slots for six of those: with the
+//! switch the mask they come from, the async queue's rows, the table of
+//! their last sync points and the two tests of a sync point's slot are made
+//! to hold eight (`larp_game::subrender::AsyncSlots`). If any of that
+//! fails, async compute is off as without it.
+//!
+//! And so it is with every number of threads above the build's five for
+//! now: all contexts together have twelve track slots ([`tracked`]), and a
+//! context without one stops the title (seen with eight threads). It takes
+//! async contexts shared between the threads, which is not done.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -46,10 +55,12 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use larp_game::subrender::{Act, By, Fill, Subrender, Table};
+use larp_game::subrender::{Act, AsyncSlots, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
+/// The slots below an async context's first.
+const SLOTS_BEFORE_ASYNC: usize = 5;
 
 struct Live {
     table: &'static Subrender,
@@ -58,6 +69,8 @@ struct Live {
     homes: Vec<usize>,
     /// The index bytes of the threads added.
     added: &'static [u8],
+    /// The title has async contexts for eight threads ([`async_slots`]).
+    async_slots: bool,
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
@@ -592,8 +605,89 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }
+        if live.async_slots {
+            async_rows(&live.table.async_slots, this);
+        }
         result
     }
+}
+
+/// The async queue's rows behind the build's six, as its constructor fills
+/// those (all alike), and their count.
+///
+/// # Safety
+/// `queue` is the queue its constructor has just made, with rows allocated
+/// for every slot, and nothing uses it yet.
+unsafe fn async_rows(a: &AsyncSlots, queue: usize) {
+    // SAFETY: by contract.
+    unsafe {
+        let rows = *((queue + a.rows_at) as *const usize) as *mut u8;
+        for row in a.rows..a.slots {
+            std::ptr::copy_nonoverlapping(rows, rows.add(row * a.row), a.row);
+        }
+        *((queue + a.count_at) as *mut u32) = a.slots as u32;
+    }
+}
+
+/// Whether `LARP_ASYNC_COMPUTE=1` asks for async compute with more threads
+/// than the build's.
+fn async_asked() -> bool {
+    std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1")
+}
+
+/// Whether the title's track slots are enough for the render thread's
+/// context and two for each of `threads` recording threads.
+fn tracked(a: &AsyncSlots, threads: usize) -> bool {
+    2 * threads < a.track_slots
+}
+
+/// Gives the title eight async contexts' slots for its six, but for the
+/// rows, which [`async_rows`] adds when the queue is made. What is done
+/// when a later step fails only leaves room the title does not use.
+fn async_slots(a: &AsyncSlots, base: usize) -> Result<(), String> {
+    let all = SLOTS_BEFORE_ASYNC + a.slots;
+    let table = larp_loader::Moved {
+        rva: a.last_sync as u32,
+        len: (a.last_syncs * 8) as u32,
+        room: (all * 8) as u32,
+        sites: a.last_sync_sites,
+        extra: &[],
+        fields: &[],
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; no title code has run and no hook is placed.
+    let homes = unsafe { larp_loader::move_data(base, &[table]) }
+        .map_err(|e| format!("the last sync points not moved: {e}"))?;
+    // SAFETY: the elements behind the build's, in the room just made.
+    unsafe {
+        std::ptr::write_bytes(
+            (homes[0] as *mut u64).add(a.last_syncs),
+            0xFF,
+            all - a.last_syncs,
+        )
+    };
+    let patch = |site: &larp_game::subrender::Site, new: &[u8]| {
+        // SAFETY: as above; the bytes replaced are compared first.
+        unsafe { larp_loader::patch(base + site.rva, site.old, new) }
+            .map_err(|e| format!("title+{:#x} not patched: {e}", site.rva))
+    };
+    let rows = ((a.slots * a.row) as u32).to_le_bytes();
+    patch(&a.rows_alloc, &with_last(&a.rows_alloc, &rows))?;
+    for range in &a.ranges {
+        patch(range, a.range_new)?;
+    }
+    patch(
+        &a.mask,
+        &with_last(&a.mask, &[((1u32 << a.slots) - 1) as u8]),
+    )
+}
+
+/// The bytes at `site` with the last of them `last`.
+fn with_last(site: &larp_game::subrender::Site, last: &[u8]) -> Vec<u8> {
+    let mut new = site.old.to_vec();
+    let at = new.len() - last.len();
+    new[at..].copy_from_slice(last);
+    new
 }
 
 /// `mov byte [rax + flag], 1` as the title has it, then the index byte:
@@ -641,16 +735,28 @@ fn asked(most: usize) -> Option<usize> {
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
+    let threads = made(blake3_hex, base);
+    if let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) {
+        crate::phaseorder::install(&s.queue, base, threads);
+    }
+}
+
+/// [`recording_threads`], and how many there will be.
+fn made(blake3_hex: &str, base: usize) -> usize {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        return;
+        return BUILT;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        return BUILT;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
-        tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
+        tracing::warn!(
+            "recording threads: the title's TLS index is not known; the title keeps its {BUILT}"
+        );
+        return BUILT;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -658,7 +764,14 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
-        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| larp_loader::Moved {
+            rva: t.rva as u32,
+            len: t.len as u32,
+            room: room(t, highest) as u32,
+            sites: t.sites,
+            extra: t.extra,
+            fields: t.fields,
+        })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
@@ -666,12 +779,41 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
+            return BUILT;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
-    tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
+    tracing::debug!(
+        "hook: recording threads: {} arrays moved, {sites} instructions aimed at them",
+        s.tables.len()
+    );
+    let enough = tracked(&s.async_slots, threads);
+    if async_asked() && !enough {
+        tracing::warn!(
+            "recording threads: LARP_ASYNC_COMPUTE: {threads} threads need {} track slots and the title has {}; \
+             async compute stays off",
+            1 + 2 * threads,
+            s.async_slots.track_slots
+        );
+    }
+    let async_slots = async_asked()
+        && enough
+        && match async_slots(&s.async_slots, base) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    "recording threads: LARP_ASYNC_COMPUTE: {e}; async compute stays off"
+                );
+                false
+            }
+        };
+    let live = LIVE.get_or_init(|| Live {
+        table: s,
+        base,
+        homes,
+        added,
+        async_slots,
+    });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
@@ -679,17 +821,34 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+    match place(s, base, tls, threads, async_slots) {
+        Ok(replayed) => {
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+                if async_slots {
+                    "on, with 8 contexts"
+                } else {
+                    "off"
+                }
+            );
+            threads
+        }
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            BUILT
+        }
     }
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(
+    s: &'static Subrender,
+    base: usize,
+    tls: u32,
+    threads: usize,
+    async_on: bool,
+) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -708,12 +867,6 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
         let (start, end) = ends(&[rva])?[0];
         unsafe { larp_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
-    };
-    let with_last = |site: &larp_game::subrender::Site, last: &[u8]| -> Vec<u8> {
-        let mut new = site.old.to_vec();
-        let at = new.len() - last.len();
-        new[at..].copy_from_slice(last);
-        new
     };
 
     // 3. The setters.
@@ -784,14 +937,137 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     for (site, routine) in s.shadow_views.iter().zip(views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
-            .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
+        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }.map_err(|e| {
+            format!(
+                "a shadow map's view at title+{:#x} not patched: {e}",
+                site.rva
+            )
+        })?;
     }
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
-        .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+        .map_err(|e| {
+            format!(
+                "the state record's clearing at title+{:#x} not replaced: {e}",
+                s.track_made.rva
+            )
+        })?;
+    patch(
+        "the contexts' slot mask",
+        s.context_slots.rva,
+        s.context_slots.old,
+        &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]),
+    )?;
+    detour(
+        "frame_run_render_phases",
+        s.run_phases,
+        run_phases as *const () as usize,
+        &RUN_PHASES,
+    )?;
+    if !async_on {
+        patch(
+            "async compute's switch",
+            s.async_compute.rva,
+            s.async_compute.old,
+            &with_last(&s.async_compute, &[0]),
+        )?;
+    }
+    patch(
+        "the count",
+        s.count.rva,
+        s.count.old,
+        &with_last(&s.count, &(threads as u32).to_le_bytes()),
+    )?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> &'static Subrender {
+        let build = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        larp_game::hooks::hooks(build)
+            .and_then(|h| h.subrender)
+            .unwrap()
+    }
+
+    /// The queue gets the build's row twice more, and says eight.
+    #[test]
+    fn the_async_queue_gets_a_row_for_every_slot() {
+        let a = &table().async_slots;
+        let mut rows = vec![0u8; a.slots * a.row];
+        for (at, byte) in rows[..a.rows * a.row].iter_mut().enumerate() {
+            *byte = (at % a.row % 251) as u8;
+        }
+        let mut queue = vec![0usize; 16];
+        queue[a.rows_at / 8] = rows.as_mut_ptr() as usize;
+        // SAFETY: an object and rows as the constructor leaves them.
+        unsafe { async_rows(a, queue.as_mut_ptr() as usize) };
+        assert!(rows.chunks(a.row).all(|row| row == &rows[..a.row]));
+        assert_eq!(queue[a.count_at / 8] >> 32, a.slots);
+    }
+
+    /// The slot test as it was takes 5 to 10, and as it is made 5 to 12.
+    /// The build's five threads have track slots for two contexts each,
+    /// and no more threads do.
+    #[test]
+    fn async_compute_stays_off_without_track_slots() {
+        let a = &table().async_slots;
+        assert!(tracked(a, BUILT));
+        assert!((BUILT + 1..=8).all(|threads| !tracked(a, threads)));
+    }
+
+    #[test]
+    fn the_slot_test_takes_eight_slots() {
+        let a = &table().async_slots;
+        let takes = |code: &[u8], slot: u32| {
+            // `lea ecx, [rax + d]; cmp ecx, imm; ja`
+            let (d, imm) = (code[2] as i8 as u32, code[5] as i8 as u32);
+            slot.wrapping_add(d) > imm
+        };
+        let of = |code: &[u8]| (0..256).filter(|&s| takes(code, s)).collect::<Vec<_>>();
+        for range in &a.ranges {
+            assert_eq!(of(range.old), (5..=10).collect::<Vec<_>>());
+        }
+        assert_eq!(of(a.range_new), (5..=12).collect::<Vec<_>>());
+    }
+
+    /// Every address of the slots' table is in the title's prepared image
+    /// (`LARP_TEST_IMAGE`) as the table says.
+    #[test]
+    #[ignore = "needs a title's prepared image (LARP_TEST_IMAGE)"]
+    fn a_titles_image_takes_the_async_slots() {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut u8, flags: u32) -> *mut u8;
+        }
+        let path = std::env::var_os("LARP_TEST_IMAGE").unwrap();
+        let wide: Vec<u16> = path.encode_wide().chain(Some(0)).collect();
+        // SAFETY: a prepared image: no entry point, no imports.
+        let base = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) } as usize;
+        assert_ne!(base, 0);
+        let a = &table().async_slots;
+        async_slots(a, base).unwrap();
+        // SAFETY: the image's code, mapped.
+        let at = |rva: usize, n: usize| unsafe {
+            std::slice::from_raw_parts((base + rva) as *const u8, n)
+        };
+        assert_eq!(at(a.mask.rva + 6, 1), [0xFF]);
+        assert_eq!(
+            at(a.rows_alloc.rva + 1, 4),
+            (8 * a.row as u32).to_le_bytes()
+        );
+        // Both readers of the last sync points reach the same new table,
+        // whose added elements are -1.
+        let reached = [0x9_451E, 0x4FB_3B33].map(|rva: usize| {
+            let rel = i32::from_le_bytes(at(rva + 3, 4).try_into().unwrap());
+            (base + rva + 7).wrapping_add_signed(rel as isize)
+        });
+        assert_eq!(reached[0], reached[1]);
+        assert_ne!(reached[0], base + a.last_sync);
+        // SAFETY: the table's added elements.
+        let added = unsafe { std::slice::from_raw_parts((reached[0] as *const u64).add(11), 2) };
+        assert_eq!(added, [u64::MAX; 2]);
+    }
 }

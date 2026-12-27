@@ -89,7 +89,7 @@ const WAITED_FRAMES: usize = 3;
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
 /// texture's), of buffer views (the draws' pass over the buffer views picked
 /// by index, `crate::draw`, looks at a freed one again and makes it null).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];

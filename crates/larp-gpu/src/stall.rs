@@ -13,6 +13,9 @@
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
+//! It also prints every thread's stack at the first report of up to
+//! `LARP_STALL_STACKS` stalls a run (1 by default, 0 for none), 30 s apart
+//! at least ([`stacks_early`]).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 
@@ -252,56 +255,99 @@ pub(crate) fn start() {
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
-            let mut frame = crate::frame::current();
-            let mut since = std::time::Instant::now();
-            // Said at the time, and once more at three times it (what
-            // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                COARSE.store(now_ms(), Relaxed);
-                crate::host::tick();
-                let now = crate::frame::current();
-                if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
-                    continue;
-                }
-                let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
-                    said += 1;
-                    say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+        let _ = std::thread::Builder::new()
+            .name("larp-stall".into())
+            .spawn(|| {
+                let mut frame = crate::frame::current();
+                let mut since = std::time::Instant::now();
+                // Said at the time, and once more at three times it (what
+                // moved between the two tells a slow wait from a stuck one).
+                let mut said = 0;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    COARSE.store(now_ms(), Relaxed);
+                    crate::host::tick();
+                    let now = crate::frame::current();
+                    if now != frame {
+                        (frame, since, said) = (now, std::time::Instant::now(), 0);
+                        continue;
+                    }
+                    let s = since.elapsed().as_secs();
+                    if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                        said += 1;
+                        say(&format!("no frame begun for {s} s (frame {frame})"));
+                        if said == 1 {
+                            stacks_early(&format!("no frame begun for {s} s (frame {frame})"));
+                        }
                     }
                 }
-            }
-        });
+            });
     });
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
-/// [`stacks_with`]).
+/// [`stacks_at_stall`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Keeps `dump` for [`stacks`].
-pub(crate) fn stacks_with(dump: fn()) {
+/// `dump` prints every thread's stack (`larp_loader::dump_stacks`): where
+/// each thread waits during a stall (at a lock of ours, the title's, or in
+/// the system). A title that has stopped for good says nothing else, and
+/// no debugger attaches from outside under Proton. `LARP_STACKS`
+/// (diagnostics builds) prints them at set times as well.
+pub fn stacks_at_stall(dump: fn()) {
     let _ = STACKS.set(dump);
 }
 
-/// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
-/// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
-/// builds) prints them at set times instead.
-fn stacks(why: &str) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many stalls a run prints every thread's stack for, at the stall's
+/// first report (`LARP_STALL_STACKS`, 1 by default, 0 for none). At the
+/// first report, not later: the title's watchdog ends a process whose
+/// heartbeat stood still for 30 s (`larp_loader` `HEARTBEAT`, build
+/// b99f876b), so a dump at three times the default `LARP_STALL_S` (60 s)
+/// came after the kill and never showed a real hang (2026-12-09). And the
+/// freezes in play last about 2.5 s: with `LARP_STALL_S=1` or `2` only the
+/// first report falls inside one.
+fn stacks_per_run() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("LARP_STALL_STACKS").ok();
+        stacks_per_run_from(raw.as_deref())
+    })
+}
+
+fn stacks_per_run_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
+}
+
+/// The least time between two of [`stacks_early`]'s dumps: loading stalls
+/// one after another, and would take every dump before play begins.
+const STACKS_APART: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a stall gets its dump: some left, and none in the last
+/// [`STACKS_APART`].
+fn stacks_turn(done: u32, per_run: u32, since_last: Option<std::time::Duration>) -> bool {
+    done < per_run && since_last.is_none_or(|d| d >= STACKS_APART)
+}
+
+/// Every thread's stack at a stall's first report, while the title is
+/// still stopped, for up to `LARP_STALL_STACKS` stalls a run. Called only
+/// from the watching thread, so its state needs no lock.
+fn stacks_early(why: &str) {
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let Some(dump) = STACKS.get() else { return };
-    if DONE.swap(true, Relaxed) {
+    let per_run = stacks_per_run();
+    let done = DONE.load(Relaxed);
+    // A poisoned lock means a dump panicked before: dump no more.
+    let Ok(mut last) = LAST.lock() else { return };
+    if !stacks_turn(done, per_run, last.map(|t| t.elapsed())) {
         return;
     }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
+    *last = Some(std::time::Instant::now());
+    DONE.store(done + 1, Relaxed);
+    tracing::warn!(
+        "stall: {why}; every thread's stack follows ({} of {per_run}, LARP_STALL_STACKS)",
+        done + 1
+    );
     dump();
 }
 
@@ -393,5 +439,28 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stacks_per_run_reads_a_count_or_none() {
+        assert_eq!(stacks_per_run_from(None), 1);
+        assert_eq!(stacks_per_run_from(Some(" 12 ")), 12);
+        assert_eq!(stacks_per_run_from(Some("0")), 0);
+        assert_eq!(stacks_per_run_from(Some("lots")), 1);
+    }
+
+    #[test]
+    fn a_stall_gets_a_dump_while_some_are_left_and_apart() {
+        assert!(stacks_turn(0, 3, None));
+        assert!(!stacks_turn(0, 0, None));
+        assert!(!stacks_turn(3, 3, None));
+        assert!(!stacks_turn(1, 3, Some(Duration::from_secs(5))));
+        assert!(stacks_turn(1, 3, Some(Duration::from_secs(30))));
     }
 }

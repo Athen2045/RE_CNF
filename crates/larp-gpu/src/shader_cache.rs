@@ -74,6 +74,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -96,6 +99,16 @@ fn build() -> &'static [u8; 32] {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
+}
+
+/// The translation of a program whose code is a replacement's
+/// (`crate::shader_replace`), its constants all read through the lists
+/// (`larp_shader::emit::translate_with_lists`), from the cache when there is
+/// one: an entry of its own.
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-lists.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -204,7 +217,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -282,6 +295,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
+    }
+    word(&mut out, s.direct_cbvs.len() as u32);
+    for &(slot, entry) in &s.direct_cbvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
     }
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
@@ -373,6 +391,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
     let n = r.word()? as usize;
+    let mut direct_cbvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         root_indexed_views.push(RootIndexedView {
@@ -407,6 +430,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         samplers,
         static_samplers,
         root_cbvs,
+        direct_cbvs,
         root_srvs,
         root_uavs,
         root_indexed_views,

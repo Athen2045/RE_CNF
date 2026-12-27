@@ -37,7 +37,9 @@
 //! are generated on a list of ours and the first is shown at once; the others
 //! and the title's own picture, kept in a texture of ours, are shown at
 //! even steps of the title's frame time by a thread of ours ([`pacer`]).
-//! The title's present call never waits for any of it.
+//! The title's present call never waits for any of it. The steps start
+//! when the card has made the first generated picture, not at the present
+//! (`LARP_FG_PACE_MADE`, on unless `0`: [`pace_from_made`]).
 //!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
@@ -242,13 +244,8 @@ pub fn ask(count: u32) -> u32 {
 /// can generate, else FSR), from any thread at any time; taken at the
 /// title's next present.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=2)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    // Only 1 and 2 name a generator; anything else is the default (0).
+    ASKED_GENERATOR.store(which.filter(|n| (1..=2).contains(n)).unwrap_or(0), Relaxed);
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -571,6 +568,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
+    list.noted_direct();
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -809,6 +807,15 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The first generated picture of the title's last frame, until the card
+    /// has made it: our fence's value behind it, and the title's present.
+    /// The pictures that wait are shown at their steps from when it is made
+    /// ([`pacer`]), not from the present: it is shown the moment it is made,
+    /// a generation's time after the present, and the title's own picture,
+    /// ready long before its time, would otherwise follow it by that much
+    /// less than a step (short and long steps in turn: about 13 and 20 ms
+    /// at 30 fps 2x, judder at an even 60 on the counter).
+    anchor: Option<(u64, Instant)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -841,6 +848,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            anchor: None,
         })
     }
 
@@ -954,7 +962,7 @@ impl Presenting {
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                    panel = crate::overlay::record(list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
@@ -978,6 +986,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1098,6 +1107,27 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
         };
         tracing::error!("{} frame generation is off for the rest of the run: {why}; {after}", generator.name());
     }
+}
+
+/// What `pending` holds for title list `list`, taken out of it.
+fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+    let index = pending.iter().position(|(key, _)| *key == list)?;
+    Some(pending.remove(index).1)
+}
+
+/// The title resets or lets go of list `list` (`crate::list`): what its
+/// recording gathered is let go, so a later recording on it that has no
+/// dispatch does not take an old frame's depth and motion vectors. What
+/// was submitted already ([`submitted`]) stays for the next present.
+/// Ported from larpcity/larp 61ad5b8 (2026-12-06, GPL-3.0-or-later).
+pub(crate) fn discard_recording(list: This) {
+    if !PENDING_ANY.load(Relaxed) {
+        return;
+    }
+    let mut pending = held(&PENDING);
+    // (None where the list's recording had no dispatch.)
+    let _ = take_pending(&mut pending, list as usize);
+    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 /// Inputs gathered so far are let go: no present takes them.
@@ -1222,7 +1252,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
     let inputs = held(&SUBMITTED).take();
@@ -1402,6 +1432,8 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
+    // The steps start when the card has made that picture ([`pacer`]).
+    p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -1509,7 +1541,7 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         false
     };
-    if plain {
+    if plain || crate::reflex::pace::pauses() {
         return off(&mut earlier, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
@@ -1598,6 +1630,14 @@ fn streamline_frame(
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
+        // The picture without the bars beside it.
+        let place = crate::planes::fitted(window, size);
+        let picture = crate::streamline::Extent {
+            left: place[0],
+            top: place[1],
+            width: place[2],
+            height: place[3],
+        };
         tagged = crate::streamline::tag(
             frame,
             list,
@@ -1614,8 +1654,9 @@ fn streamline_frame(
             hudless.as_ref().map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
-                extent: extent(window[0], window[1]),
+                extent: picture,
             }),
+            (place != [0, 0, window[0], window[1]]).then_some(picture),
         );
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
@@ -1698,18 +1739,78 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
 }
 
+/// Whether the steps between shown pictures start when the card has made
+/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
+/// title's present, as before. Ported from larpcity/larp ba5dd55, 888c82e
+/// and 01a17c4 (2026-12-05/06, GPL-3.0-or-later), as are [`clamp_step`],
+/// [`anchor_wait_cap`] and the anchor in [`pacer`].
+fn pace_from_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "FSR frame generation: steps from when the first generated picture is made (LARP_FG_PACE_MADE)");
+        on
+    })
+}
+
+/// The title's frame time as the pacer takes it: within 4 and 160 ms (15
+/// fps and below would otherwise have their steps cut short).
+fn clamp_step(step: Duration) -> Duration {
+    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// The longest the pacer waits for the first generated picture and moves
+/// the others by: a step less a margin, so the title's own picture, due a
+/// step before the next present, stays ahead of it at 2x to 4x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        // The first generated picture not yet made: once the card has made
+        // it, the pictures that wait move by the time that took, so that
+        // each follows the one before by a whole step. Looked at every half
+        // millisecond; waited for and moved by at most [`anchor_wait_cap`].
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, since)) = p.anchor
+        {
+            // SAFETY: our fence.
+            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
+            if made || took >= most {
+                p.anchor = None;
+                let shift = took.min(most);
+                for (at, _) in p.waiting.iter_mut() {
+                    *at += shift;
+                }
+            } else {
+                presenting = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+        }
+        let due = presenting
+            .as_ref()
+            .and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -1771,4 +1872,42 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::{Duration, anchor_wait_cap, clamp_step, take_pending};
+
+    #[test]
+    fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
+        let mut pending = vec![(1, "discarded recording"), (2, "another list")];
+        assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
+        assert_eq!(take_pending(&mut pending, 1), None);
+        assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+    }
+
+    #[test]
+    fn steps_are_clamped_to_4_and_160_ms() {
+        let ms = Duration::from_millis;
+        assert_eq!(clamp_step(ms(1)), ms(4));
+        let frame = Duration::from_micros(33_333);
+        assert_eq!(clamp_step(frame), frame);
+        assert_eq!(clamp_step(ms(120)), ms(120));
+        assert_eq!(clamp_step(ms(250)), ms(160));
+    }
+
+    #[test]
+    fn the_title_picture_stays_ahead_of_the_next_present() {
+        for interval in [16_667, 33_333, 66_667, 160_000].map(Duration::from_micros) {
+            for each in 1..=3 {
+                let cap = anchor_wait_cap(interval, each);
+                assert!(cap > Duration::ZERO);
+                let kept_at = interval / (each + 1) * each + cap;
+                assert!(kept_at < interval, "{each} {interval:?}");
+            }
+        }
+        let ms = Duration::from_millis;
+        assert_eq!(anchor_wait_cap(ms(66), 1), ms(32));
+        assert_eq!(anchor_wait_cap(ms(64), 3), ms(15));
+    }
 }

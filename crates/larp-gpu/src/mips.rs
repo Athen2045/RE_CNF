@@ -83,6 +83,15 @@
 //! with no lock; what it made is queued under the handles' lock, with the
 //! completion that may follow.
 //!
+//! **Who makes the texture.** Not the drain: it runs inside a submission,
+//! which others wait for, and a texture's place in a heap takes some tenths of
+//! a millisecond to find and make. In the longest frames of a fast drive the
+//! drain made textures for 48 to 85 ms (runs 40 and 41, 2026-12-23). So the
+//! storage worker that lands a buffer makes its change's texture before the
+//! upload into it is queued ([`landed`]), and a change with nothing to read
+//! has its made by a thread of its own ([`make_ahead`]). A drain that comes
+//! first makes it all the same, or waits for the one being made.
+//!
 //! **Release.** The record goes, and the entry with it
 //! (`crate::texevents::handle_released`): the slots showing its texture keep
 //! it until their lists have finished (`crate::texevents::linger`), and the
@@ -173,6 +182,11 @@
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
+//! **The cap.** Whatever the budget leaves, the kept side holds at most
+//! `LARP_KEPT_MAX_MB` (1024 MB by default; `0` keeps none): on a 16 GB
+//! card the budget alone let it reach 5 to 12 GB, and the system then moved
+//! memory out under the frame (drops). Ported from cnf-larp-amd.
+//!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
 //! whole in the front end), from its place to its release. Its bytes come
@@ -228,7 +242,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -728,6 +742,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // (Not under the lock: its pages are the system's to give.)
+    let memory = Memory::zeroed(len as usize);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,7 +795,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1079,9 +1094,30 @@ pub fn landed(into: Destination, ok: bool) {
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change {
+            id,
+            shape,
+            hosted,
+            new,
+            cpu,
+            image,
+            origin,
+        } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // Here, with no lock held, so that no submission makes it (module
+            // comment). One the host has no memory for gets no copy.
+            hosted.texture(crate::texevents::Maker::Thread);
+            let d = detile(
+                &shape,
+                &hosted,
+                new,
+                b.offset,
+                bytes,
+                cpu,
+                image.as_ref(),
+                DETILED_BYTES,
+                kept_check(),
+            );
             (id, d, shape, new, origin)
         }
     };
@@ -1178,18 +1214,6 @@ fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::
     crate::resource::placed_layout(&k)
 }
 
-/// Where the layout puts level `level` of slice `slice` in the range's
-/// image: `[start, end)`.
-fn place(layout: &larp_formats::texture::Layout, level: u32, slice: u32) -> (u64, u64) {
-    let m = &layout.mips[level as usize];
-    let start = u64::from(slice) * layout.slice_size + m.offset;
-    let extent = match m.tail {
-        Some(_) => layout.alignment,
-        None => u64::from(m.pitch) * u64::from(m.rows) * u64::from(layout.desc.element_bytes),
-    };
-    (start, start + extent)
-}
-
 /// The subresource of `hosted` (of `shape`) that holds title level `level`
 /// of slice `slice`, if it holds it.
 fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option<u32> {
@@ -1243,7 +1267,11 @@ fn relocated(
     r.slice_size = len;
     r.size = len;
     for (level, m) in r.mips.iter_mut().enumerate() {
-        m.offset = if pieces.contains(&(level as u32 + shift, slice)) { place(layout, level as u32, slice).0 - offset } else { 0 };
+        m.offset = if pieces.contains(&(level as u32 + shift, slice)) {
+            layout.level(level as u32, slice).0 - offset
+        } else {
+            0
+        };
     }
     r
 }
@@ -1293,7 +1321,7 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    let slices = if three_d { 1 } else { layout.slices };
+    let slices = layout.array_slices();
     let mut pieces = Vec::new();
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
         for slice in 0..slices {
@@ -1301,7 +1329,7 @@ fn detile(
                 pieces.push((level, slice));
                 continue;
             }
-            let (a, b) = place(layout, level - shift, slice);
+            let (a, b) = layout.level(level - shift, slice);
             if a >= offset && b <= end {
                 pieces.push((level, slice));
             } else if a < end && b > offset {
@@ -1342,14 +1370,20 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let moved;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            moved = relocated(layout, slice, offset, len, &pieces, shift);
+            (&moved, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1437,7 +1471,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let slices = layout.array_slices();
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
@@ -1522,9 +1556,37 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
+    if hosted.made().is_none() && !hosted.unmade() {
+        make_ahead(&hosted);
+    }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+}
+
+/// Has `hosted`'s texture made by a thread of its own, started at the first
+/// call, ahead of the drain that needs it (module comment, "Who makes the
+/// texture"). Never waits; without the thread the drain makes it.
+fn make_ahead(hosted: &Arc<Hosted>) {
+    use std::sync::mpsc::{Sender, channel};
+    static THREAD: OnceLock<Option<Sender<Arc<Hosted>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = channel::<Arc<Hosted>>();
+        let named = std::thread::Builder::new().name("larp-textures".into());
+        let work = move || {
+            for hosted in receive {
+                // (Let go by everyone else meanwhile: of no use.)
+                if Arc::strong_count(&hosted) > 1 {
+                    hosted.texture(crate::texevents::Maker::Thread);
+                }
+            }
+        };
+        named.spawn(work).ok().map(|_| send)
+    });
+    if let Some(thread) = thread {
+        // (Fails only once the thread is gone: the drain's turn.)
+        let _ = thread.send(hosted.clone());
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1681,6 +1743,16 @@ impl Store {
             return;
         }
         self.looked = frame;
+        // A cap on the kept side whatever the budget says
+        // ([`kept_cap`]): left to the budget alone it held 5 to 12 GB on a
+        // 16 GB card, the card filled and the system moved memory out under
+        // the frame (cnf-larp-amd Update 2, GPL-3.0-or-later).
+        let cap = kept_cap();
+        while self.kept_bytes > cap {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
@@ -1714,6 +1786,23 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The most bytes of kept textures ([`Store::trim`]): `LARP_KEPT_MAX_MB`,
+/// 1024 MB by default; `0` keeps none. Read once.
+fn kept_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = kept_cap_mb(std::env::var("LARP_KEPT_MAX_MB").ok().as_deref());
+        tracing::info!("kept textures: at most {mb} MB (LARP_KEPT_MAX_MB)");
+        mb << 20
+    })
+}
+
+/// `LARP_KEPT_MAX_MB`'s value in MB: a whole number, else the default 1024.
+fn kept_cap_mb(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1024)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -1876,11 +1965,22 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // SAFETY: the texture's bytes, which the title's own constructor
             // gave the card as its memory: committed and readable, written
             // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(
+                shape,
+                hosted,
+                (0, mips),
+                0,
+                bytes,
+                false,
+                None,
+                LOADED_BYTES,
+                false,
+            );
             let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+            let slices = layout.array_slices();
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
             if d.misplaced || missing > 0 {
                 premise(PLACE, || {
@@ -2260,22 +2360,23 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
-    let layout = with_mips(|m| match record(m, handle) {
-        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
+    let shape = with_mips(|m| match record(m, handle) {
+        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.clone()),
         _ => None,
     });
-    let Some(layout) = layout else {
+    let Some(shape) = shape else {
         premise(NOT_READ, || format!("the memory of loaded handle {handle:#x} asked for: it has no texture"));
         return None;
     };
+    let layout = shape.layout();
     let len = len.min(layout.size as usize);
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
-    let slices = if three_d { 1 } else { layout.slices };
+    let slices = layout.array_slices();
     let mut tiled = vec![0u8; layout.size as usize];
     for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
         let mut image = None;
         for slice in 0..slices {
-            if place(&layout, level, slice).0 >= len as u64 {
+            if layout.level(level, slice).0 >= len as u64 {
                 continue;
             }
             if image.is_none() {
@@ -2690,5 +2791,18 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::kept_cap_mb;
+
+    #[test]
+    fn the_cap_is_read_in_mb_with_1024_by_default() {
+        assert_eq!(kept_cap_mb(None), 1024);
+        assert_eq!(kept_cap_mb(Some("2048")), 2048);
+        assert_eq!(kept_cap_mb(Some(" 0 ")), 0);
+        assert_eq!(kept_cap_mb(Some("lots")), 1024);
     }
 }

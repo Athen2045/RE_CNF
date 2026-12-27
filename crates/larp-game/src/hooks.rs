@@ -342,6 +342,21 @@ pub struct Capacities {
     /// The title breaks unless the back buffers leave under 2 MiB of it:
     /// Series X's fits only a 4K output with no UI plane.
     pub backbuffer_budget: [(usize, u8, u32); 2],
+    /// What an output size the title has no mode for needs
+    /// (`LARP_RESOLUTION=1920x1200`), from larp-more-better 0.8.1
+    /// `ultrawide_output` (GPL-3.0-or-later).
+    pub native_output: NativeOutput,
+}
+
+/// See [`Capacities::native_output`].
+#[derive(Debug, Clone, Copy)]
+pub struct NativeOutput {
+    /// The 3840x2160 entry of the title's list of display modes: 16 bytes,
+    /// width and height first, and their BLAKE3.
+    pub mode: (usize, &'static str),
+    /// The `f32` immediate of the temporal render scale the title takes with
+    /// that mode, and its stock value (the other modes' is 1).
+    pub scale: (usize, f32),
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -621,6 +636,27 @@ pub struct MipCounts {
     pub scales: usize,
     pub mip_bias: usize,
     pub motion: usize,
+}
+
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// for the whole session. The hold puts that value back where the title's
+/// per-frame consumer divides by it. The metres global at +0x6b520b0 is
+/// written only by the title's settings apply and never clobbered, so the
+/// hold never writes it.
+///
+/// Build b99f876b. Places and globals from larpcity/larp 58a733c
+/// (2026-12-08, GPL-3.0-or-later), which took them from ToLIManl/VIctory-Hydra
+/// (ecbd78be7, "Stage 14"); not checked against the image here.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -1115,6 +1151,74 @@ pub struct TintLookup {
     pub probe: usize,
 }
 
+/// The title's range allocator with 16-bit node indices (its node array
+/// `[+0x908F020]`, 20-byte nodes on two doubly linked lists between a head
+/// and a tail sentinel; each slot's 48-byte record at `[+0x908EFF0]` names a
+/// node for each of its two ranges), and the race that breaks its lists.
+///
+/// `slot_ensure(owner, size, slot)` reads a slot's two range sizes with no
+/// lock held, then frees and allocates each range through functions that
+/// each take the allocator's lock for themselves. Two workers that ensure
+/// the same slot at once both find it too small and both allocate its node,
+/// which links a live node twice; the lists then hold a cycle (a worker
+/// walks it forever, no frame begins and the title's watchdog ends the run
+/// with its write to 0 at `+0x2215C35`) or a -1 link. Holding the
+/// allocator's own recursive lock across the whole of `slot_ensure` keeps
+/// the lists whole (`apps/larp` `hooks.rs` `range_allocator`).
+///
+/// Found and fixed in VIctory (pull request 466), ported through
+/// larp-linux and iceboerg00/larp-amd (`13750be`, GPL-3.0-or-later), for
+/// build b99f876b. Checked against that build's image: `slot_ensure`'s
+/// only caller is the call at `+0x82CD41`; the lock functions are the
+/// pager's ([`StreamPager::lock_fn`], [`StreamPager::unlock_fn`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(owner, size, slot) -> u64`.
+    pub slot_ensure: Function,
+    /// Offsets in the image of the allocator's lock token and of the
+    /// title's recursive lock's enter and leave functions.
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+}
+
+/// The title's wait for a graph of jobs, and its pools of job threads
+/// (`apps/larp` `joinwake.rs`). Places from larp-more-better 0.8.1.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinWake {
+    /// `TaskGraph_WaitAndReset(graph)`, and its first instructions.
+    pub wait: usize,
+    pub wait_starts: &'static [u8],
+    /// Where the main thread's wait for the world's graph returns to.
+    pub world_wait_returns: usize,
+    /// `Job_PoolWakeWorkers(pool, threads to have awake)`.
+    pub wake: usize,
+    /// Four pools of 0x40 bytes.
+    pub pools: usize,
+    /// Code that shows the pools are laid out as expected: what, where, its
+    /// length and the start of its BLAKE3.
+    pub relied_on: &'static [(&'static str, usize, usize, &'static str)],
+}
+
+/// The title's levels of the pad's motors (`apps/larp` `padfeel.rs`). Places
+/// from larp-more-better 0.8.1; what each does was read in this build's code.
+#[derive(Debug, Clone, Copy)]
+pub struct PadFeel {
+    /// `split(levels, strength)`: writes the small motor's level at
+    /// `levels` +0x10 and the large one's at +0x14 for one strength.
+    pub split: Function,
+    /// `pad_shake(ms, intensity, delay)`: the two motors' levels for an
+    /// intensity, handed to `submit`.
+    pub shake: Function,
+    /// The factor (f32) `pad_shake` puts on its intensity.
+    pub shake_scale: usize,
+    /// `submit(manager, ms, large of 256, ms, small of 256, delay)`, and its
+    /// first instructions.
+    pub submit: usize,
+    pub submit_starts: &'static [u8],
+    pub manager: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1148,6 +1252,8 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub join_wake: Option<JoinWake>,
+    pub pad_feel: Option<PadFeel>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1190,7 +1296,12 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub tint_lookup: Option<TintLookup>,
+    pub range_allocator: Option<RangeAllocator>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1214,6 +1325,47 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    pad_feel: Some(PadFeel {
+        split: Function {
+            rva: 0x43A_2BA0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x30, 0x43, 0xC2, 0x01],
+            rip_relative: &[4],
+        },
+        shake: Function {
+            rva: 0x112_D920,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF2, 0x59, 0x05, 0x64, 0xA8, 0x71, 0x05,
+            ],
+            rip_relative: &[8],
+        },
+        shake_scale: 0x684_8190,
+        submit: 0x112_D9D0,
+        submit_starts: &[
+            0xC5, 0xF9, 0x6E, 0x44, 0x24, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x0D, 0x19, 0xC5, 0x02,
+            0x05,
+        ],
+        manager: 0xAB7_78D0,
+    }),
+    join_wake: Some(JoinWake {
+        wait: 0x509_8940,
+        wait_starts: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+        world_wait_returns: 0x67_B779,
+        wake: 0x4DA_4240,
+        pools: 0x71B_FD00,
+        relied_on: &[
+            ("the making of a pool", 0x582_CAB0, 21, "e1bb01e1bc51d7b0"),
+            ("the taking of a job", 0x4D9_D9F0, 33, "0c0ad1aa9cf4e22f"),
+            (
+                "the test for an empty queue",
+                0x4D9_DA50,
+                11,
+                "2ca0818b6789ff23",
+            ),
+            ("the queue's taking", 0x4D9_DA60, 15, "5723c9b125cfd4f3"),
+            ("the signal to a pool", 0x4DA_4200, 60, "e9660bca5f9e9e7a"),
+            ("the waking of threads", 0x4DA_4240, 150, "5eca1f1736a86dfe"),
+        ],
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1574,6 +1726,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
         backbuffer_budget: [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)],
+        native_output: NativeOutput {
+            mode: (
+                0x615_C100,
+                "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf",
+            ),
+            scale: (0x28F_1E7E, 2.0 / 3.0),
+        },
         alias_page_table: 0x75E_AEE0,
         alias_page_table_uses: [
             (0x247_3FA1, [0x4C, 0x8D, 0x1D]),
@@ -1628,6 +1787,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         exit: 0x50E_B910,
         probe: 0x50E_B80F,
     }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        lock: 0x76B_8E70,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
+    }),
     settings: Some(SettingsManager {
         apply: Function {
             rva: 0x1D7_0C40,
@@ -1643,6 +1813,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+    }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale {
+        scale: 0x0A15_E200,
+        metres: 0x06B5_20B0,
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.

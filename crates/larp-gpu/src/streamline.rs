@@ -60,6 +60,9 @@ const USE_FRAME_BASED_RESOURCE_TAGGING: u64 = 1 << 7;
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// `kBufferTypeBackbuffer`: no resource, the part of the back buffer the
+/// picture lies in.
+const BUFFER_BACKBUFFER: u32 = 53;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -698,15 +701,34 @@ pub(crate) struct Tag<'a> {
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+/// copies each there. `part` is where the picture lies in the back buffer,
+/// if not over all of it (`crate::planes::fitted`): DLSS-G then leaves the
+/// bars alone and takes the vectors as the picture's.
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    part: Option<Extent>,
+) -> bool {
     let Some(api) = api() else { return false };
-    let Some(token) = token(api, frame) else { return false };
+    let Some(token) = token(api, frame) else {
+        return false;
+    };
     let resource = |t: &Tag| {
         // SAFETY: a live texture of ours.
         let desc = unsafe { t.texture.GetDesc() };
         Resource {
-            base: Base::new(Guid(0x3a9d70cf, 0x2418, 0x4b72, [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61]), 1),
+            base: Base::new(
+                Guid(
+                    0x3a9d70cf,
+                    0x2418,
+                    0x4b72,
+                    [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61],
+                ),
+                1,
+            ),
             kind: 0,
             native: t.texture.as_raw(),
             memory: std::ptr::null_mut(),
@@ -729,7 +751,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     if let Some(h) = &hudless {
         resources.push((resource(h), BUFFER_HUDLESS, h.extent));
     }
-    let tags: Vec<ResourceTag> = resources
+    let mut tags: Vec<ResourceTag> = resources
         .iter_mut()
         .map(|(r, kind, extent)| ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
@@ -739,6 +761,32 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             extent: *extent,
         })
         .collect();
+    // As long as there are bars, and once more when they have gone: a tag
+    // stands until another takes its place.
+    static PART: AtomicU32 = AtomicU32::new(0);
+    let whole = Extent {
+        top: 0,
+        left: 0,
+        width: 0,
+        height: 0,
+    };
+    if PART.swap(u32::from(part.is_some()), Relaxed) != 0 || part.is_some() {
+        tags.push(ResourceTag {
+            base: Base::new(
+                Guid(
+                    0x4c6a5aad,
+                    0xb445,
+                    0x496c,
+                    [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53],
+                ),
+                1,
+            ),
+            resource: std::ptr::null_mut(),
+            kind: BUFFER_BACKBUFFER,
+            lifecycle: ONLY_VALID_NOW,
+            extent: part.unwrap_or(whole),
+        });
+    }
     let viewport = viewport();
     // SAFETY: tags of the SDK's layout over resources alive for the call;
     // an open list of ours.

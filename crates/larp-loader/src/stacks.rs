@@ -19,7 +19,9 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+pub use crate::lateframes::late_frames;
+
+use crate::crash::{MAX_FRAMES, locate};
 
 /// Reads `LARP_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -61,6 +63,26 @@ struct Aligned(CONTEXT);
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    let ids = thread_ids();
+    eprintln!("larp: stacks of {} threads", ids.len());
+    for id in ids {
+        let Some(thread) = open(id) else { continue };
+        let (frames, (priority, base)) = frames_of(thread);
+        eprintln!(
+            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
+            name_of(thread),
+            locate(start_of(thread))
+        );
+        for (i, pc) in frames.into_iter().enumerate() {
+            eprintln!("    #{i:<2} {}", locate(pc as usize));
+        }
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+    }
+}
+
+/// Every thread of this process but the calling one.
+pub(crate) fn thread_ids() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -70,7 +92,7 @@ pub fn dump_stacks() {
         )
     };
     if snapshot == INVALID_HANDLE_VALUE {
-        return;
+        return Vec::new();
     }
     let mut ids = Vec::new();
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
@@ -87,36 +109,71 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
-    for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
-        if thread.is_null() {
-            continue;
-        }
-        let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
-            name_of(thread),
-            locate(start_of(thread))
-        );
-        for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
-        }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
-    }
+    ids
 }
 
+/// The thread `id` of this process, to be looked at; the caller closes it.
+pub(crate) fn open(id: u32) -> Option<HANDLE> {
+    // SAFETY: opens a thread of our own process.
+    let thread = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+            0,
+            id,
+        )
+    };
+    (!thread.is_null()).then_some(thread)
+}
+
+/// The most of a stack that is looked at, in 8-byte words.
+const MOST_WORDS: usize = 8192;
+
 /// The thread's frames and its current and base scheduling priority (0-31).
-fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+/// Its stack is copied while it is stopped and read after ([`crate::walk`]).
+pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    // (Allocated before: the stopped thread may hold the heap.)
+    let mut stack = Vec::with_capacity(MOST_WORDS);
+    let priorities = stopped(thread, &mut context, |c, low, high| {
+        let from = c.Rsp as usize;
+        if from >= low && from < high && from.is_multiple_of(8) {
+            let words = ((high - from) / 8).min(MOST_WORDS);
+            // SAFETY: committed stack of a live, stopped thread, into room
+            // for `MOST_WORDS`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(from as *const u64, stack.as_mut_ptr(), words);
+                stack.set_len(words);
+            }
+        }
+    });
+    let frames = if context.0.Rip == 0 {
+        Vec::new()
+    } else {
+        crate::walk::calls(&context.0, &stack, MAX_FRAMES)
+    };
+    (frames, priorities)
+}
+
+/// The same by `RtlVirtualUnwind`, for a thread that stands still.
+#[cfg(test)]
+pub(crate) fn frames_by_windows(thread: HANDLE) -> Vec<u64> {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    stopped(thread, &mut context, |c, low, high| {
+        crate::crash::unwind_into(*c, low, high, &mut frames)
+    });
+    frames
+}
+
+/// Stops `thread` for `look`, which gets its context and its stack's bounds
+/// and must neither allocate nor lock. Its current and base priority.
+fn stopped(
+    thread: HANDLE,
+    context: &mut Aligned,
+    look: impl FnOnce(&CONTEXT, usize, usize),
+) -> (i32, i32) {
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
         teb: std::ptr::null(),
@@ -136,30 +193,29 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
         )
     };
     if status != 0 || info.teb.is_null() {
-        return (frames, (0, 0));
+        return (0, 0);
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
-    // SAFETY: zeroed is a valid CONTEXT.
-    let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
     // SAFETY: suspends, reads and resumes a thread that is not this one;
     // nothing between suspend and resume allocates or takes a lock the
     // thread could hold besides the unwinder's own.
     unsafe {
         if SuspendThread(thread) == u32::MAX {
-            return (frames, (info.priority, info.base_priority));
+            return (info.priority, info.base_priority);
         }
+        // (A thread that ended has no block to read its stack's bounds from.)
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            // The block of a live, stopped thread of this process: its
+            // NT_TIB holds the stack base at +8 and the stack limit at +0x10.
+            let (high, low) = (info.teb.add(1).read(), info.teb.add(2).read());
+            look(&context.0, low, high);
         }
         ResumeThread(thread);
     }
-    (frames, (info.priority, info.base_priority))
+    (info.priority, info.base_priority)
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -174,7 +230,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {

@@ -127,7 +127,6 @@ pub(crate) fn meeting(from: usize, to: usize) -> Vec<Arc<Final>> {
 #[repr(u8)]
 pub(crate) enum Ended {
     /// An event of the title's over them (counted only).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     Replaced,
     /// `xmem_stream_free_single_chunk_q`.
     Released,
@@ -210,11 +209,11 @@ pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
             .map(|(&start, _)| start)
             .collect()
     };
-    if mine(&*finals()).is_empty() {
+    if mine(&finals()).is_empty() {
         return;
     }
     let mut map = finals_mut();
-    let starts = mine(&*map);
+    let starts = mine(&map);
     let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| map.remove(s)).collect();
     drop(map);
     gone_for(&gone, why);

@@ -1,5 +1,7 @@
 //! Process-wide state the implementations need.
 
+pub use larp_gpu::{last_frame, recording};
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

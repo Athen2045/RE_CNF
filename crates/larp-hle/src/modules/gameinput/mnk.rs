@@ -592,6 +592,9 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if MENU_OPEN.load(Relaxed) && message != wm::WM_KILLFOCUS {
+        return super::menumouse::settings_menu(hwnd, message, wparam, lparam);
+    }
     if !enabled() {
         return None;
     }

@@ -26,10 +26,11 @@ aims, Shift sprints; bindings.ini lists every key and the aim's speed. On the ga
 the cursor shows: hover selects, left click is A, right click is back, the wheel scrolls; on the map
 drag to pan, the wheel zooms, a click sets a waypoint. The weapon wheel takes the mouse as a stick.
 
-In the game: F9 shows the performance panel (frame rate and time, memory); F10 the settings menu:
-the upscaler (DLSS or FSR) with its mode and sharpening, frame generation (by DLSS or FSR) and
-Reflex, kept for the next launch. The output size is not in it: the game takes it only at its
-start, from options.ini.
+In the game: F9 goes through the FPS counter's sizes (simple, full, off). F10 opens the settings
+menu: arrows, a pad or the mouse; each option says under the list what it does, and changes are kept
+for the next launch. The resolution and the frame rate limit are set in options.ini instead.
+The menu's font is Archivo (Copyright 2020 The Archivo Project Authors, SIL Open Font License 1.1,
+https://openfontlicense.org).
 
 DLSS, Streamline and FSR are NVIDIA's and AMD's own libraries and are not in this package.
 configure.cmd asks whether to download each from their repositories on GitHub, into bin\dlss,

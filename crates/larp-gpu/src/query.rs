@@ -194,11 +194,19 @@ pub(crate) struct OnList {
     /// A title query is open on the list: its draws are told
     /// ([`drawn`]).
     open: std::sync::atomic::AtomicBool,
+    /// A title query was begun, ended or carried over on the list since its
+    /// reset (open or not): its list is not left out of a submission
+    /// (`crate::host::HostList::skippable`).
+    touched: std::sync::atomic::AtomicBool,
 }
 
 impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
+    }
+    /// Whether a title query touched the list since its reset.
+    pub(crate) fn has_work(&self) -> bool {
+        self.open() || self.touched.load(Ordering::Relaxed)
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
@@ -409,6 +417,8 @@ fn chunk() -> Option<Chunk> {
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    // Any kind: a list with a query of the title's is not left out.
+    list.queries().touched.store(true, Ordering::Relaxed);
     count(C_BEGINS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -445,11 +455,13 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         lost: false,
     });
     q.begin_segment(list);
+    list.queries().touched.store(true, Ordering::Relaxed);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    list.queries().touched.store(true, Ordering::Relaxed);
     count(C_ENDS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -543,6 +555,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     }
     q.open = open;
     q.begin_segment(list);
+    list.queries().touched.store(true, Ordering::Relaxed);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
@@ -582,6 +595,7 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
